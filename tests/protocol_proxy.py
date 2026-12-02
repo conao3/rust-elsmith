@@ -41,6 +41,18 @@ def receive(proc):
     return json.loads(read(int(length)))
 
 
+def receive_reply(proc, request_id):
+    while True:
+        reply = receive(proc)
+        if reply.get("method") == "textDocument/publishDiagnostics":
+            continue
+        if reply.get("method") == "workspace/diagnostic/refresh":
+            send(proc, {"jsonrpc": "2.0", "id": reply["id"], "result": None})
+            continue
+        assert reply.get("id") == request_id, reply
+        return reply
+
+
 def edit(start_line, start_col, end_line, end_col, text):
     return {
         "range": {
@@ -93,7 +105,7 @@ def navigate(proc, uri):
     results = []
     for offset, (method, params) in enumerate(requests):
         send(proc, event(method, {"textDocument": doc, **params}, 10 + offset))
-        reply = receive(proc)
+        reply = receive_reply(proc, 10 + offset)
         assert reply["id"] == 10 + offset and "result" in reply, reply
         results.append(reply["result"])
     location = lambda *args: {"uri": nav_uri, "range": span(*args)}
@@ -123,8 +135,18 @@ def navigate(proc, uri):
 
 
 FULL_CAPABILITIES = {
+    "workspace": {"diagnostics": {"refreshSupport": True}},
+
     "general": {"positionEncodings": ["utf-8", "utf-16"]},
     "textDocument": {
+        "diagnostic": {},
+        "codeAction": {
+            "codeActionLiteralSupport": {
+                "codeActionKind": {"valueSet": ["quickfix", "refactor.rewrite"]}
+            },
+            "dataSupport": True,
+            "resolveSupport": {"properties": ["edit"]},
+        },
         "hover": {"contentFormat": ["markdown", "plaintext"]},
         "completion": {
             "completionItem": {
@@ -188,7 +210,7 @@ def intelligence(proc, encoding, full):
     def call(method, params):
         request_id = next(next_id)
         send(proc, event(method, params, request_id))
-        reply = receive(proc)
+        reply = receive_reply(proc, request_id)
         assert reply["id"] == request_id and "result" in reply, reply
         return reply["result"]
 
@@ -280,6 +302,53 @@ def intelligence(proc, encoding, full):
     symbols = call("workspace/symbol", {"query": "navigation-gr"})
     assert any(symbol["name"] == "navigation-greet" for symbol in symbols), symbols
     send(proc, event("textDocument/didClose", {"textDocument": doc}))
+
+
+def diagnostics(proc, encoding, pull):
+    uri = Path("tests/fixtures/diagnostic.el").resolve().as_uri()
+    document = {"uri": uri}
+    line = '(message "日本😀") )'
+    send(proc, event("textDocument/didOpen", {"textDocument": {
+        "uri": uri, "version": 1, "languageId": "emacs-lisp", "text": line,
+    }}))
+
+    def receive_push():
+        while True:
+            reply = receive(proc)
+            assert reply.get("method") == "textDocument/publishDiagnostics", reply
+            if reply["params"]["uri"] == uri:
+                return reply["params"]["diagnostics"]
+
+    def receive_pull(request_id, previous=None):
+        params = {"textDocument": document}
+        if previous is not None:
+            params["previousResultId"] = previous
+        send(proc, event("textDocument/diagnostic", params, request_id))
+        return receive_reply(proc, request_id)["result"]
+
+    if pull:
+        report = receive_pull(301)
+        assert report["kind"] == "full", report
+        previous = report["resultId"]
+        assert receive_pull(302, previous) == {"kind": "unchanged", "resultId": previous}
+        items = report["items"]
+    else:
+        items = receive_push()
+    syntax = next(item for item in items if item["code"] == "syntax")
+    assert syntax["range"] == span(
+        0, column(line, len(line) - 1, encoding), column(line, len(line), encoding)
+    ), syntax
+
+    send(proc, event("textDocument/didChange", {
+        "textDocument": {"uri": uri, "version": 2},
+        "contentChanges": [{"text": line[:-1]}],
+    }))
+    if pull:
+        report = receive_pull(303, previous)
+        assert report["kind"] == "full" and report["items"] == [], report
+    else:
+        assert receive_push() == []
+    send(proc, event("textDocument/didClose", {"textDocument": document}))
 
 
 def session(record, capabilities, encoding, full):
@@ -381,8 +450,9 @@ def session(record, capabilities, encoding, full):
                 if encoding == "utf-16":
                     navigate(proc, uri)
                 intelligence(proc, encoding, full)
+                diagnostics(proc, encoding, full)
                 send(proc, event("shutdown", request_id=2))
-                assert receive(proc) == {"jsonrpc": "2.0", "id": 2, "result": None}
+                assert receive_reply(proc, 2) == {"jsonrpc": "2.0", "id": 2, "result": None}
                 send(proc, event("exit"))
                 assert proc.wait(timeout=10) == 0
             finally:
@@ -395,7 +465,7 @@ def session(record, capabilities, encoding, full):
 
 
 def main():
-    session("test-out/proxy.ndjson", {}, "utf-16", False)
+    session("test-out/proxy.ndjson", {"textDocument": {"publishDiagnostics": {}}}, "utf-16", False)
     session("test-out/proxy-full.ndjson", FULL_CAPABILITIES, "utf-8", True)
 
 

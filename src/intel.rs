@@ -1073,7 +1073,7 @@ impl<'a> World<'a> {
         })
     }
 
-    fn calls<'f>(items: &'f [Form], out: &mut Vec<&'f [Form]>) {
+    pub(crate) fn calls<'f>(items: &'f [Form], out: &mut Vec<&'f [Form]>) {
         for form in items {
             match form {
                 Form::List { items, .. } => {
@@ -1456,7 +1456,83 @@ impl<'a> World<'a> {
         result
     }
 
-    fn require_edit(&self, view: View, feature: &str) -> Option<Value> {
+    pub(crate) fn unique_feature(
+        &self,
+        target: View<'_>,
+        name: &str,
+        space: Space,
+        feature: &str,
+    ) -> bool {
+        if feature.is_empty()
+            || !feature
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+'))
+        {
+            return false;
+        }
+        let views = self.views();
+        let mut definitions = views.iter().filter(|view| {
+            view.analysis.definitions.iter().any(|definition| {
+                definition.name == name && definition.space == space && !definition.declaration
+            })
+        });
+        let Some(provider) = definitions.next() else {
+            return false;
+        };
+        let mut features = provider
+            .analysis
+            .definitions
+            .iter()
+            .filter(|definition| definition.space == Space::Feature && !definition.declaration);
+        if definitions.next().is_some()
+            || features.next().is_none_or(|found| found.name != feature)
+            || features.next().is_some()
+            || self
+                .catalog
+                .is_some_and(|catalog| catalog.library(feature).is_some())
+        {
+            return false;
+        }
+        let to_path = |uri: &str| {
+            url::Url::parse(uri)
+                .ok()?
+                .to_file_path()
+                .ok()?
+                .canonicalize()
+                .ok()
+        };
+        let Some(provider_path) = to_path(provider.uri) else {
+            return false;
+        };
+        let Some(target_path) = to_path(target.uri).or_else(|| {
+            let path = url::Url::parse(target.uri).ok()?.to_file_path().ok()?;
+            Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
+        }) else {
+            return false;
+        };
+        self.workspace.is_some_and(|workspace| {
+            workspace
+                .environments
+                .iter()
+                .filter(|env| target_path.starts_with(&env.root))
+                .max_by_key(|env| env.root.components().count())
+                .and_then(|env| {
+                    env.load_paths.iter().find_map(|entry| {
+                        [".elc", ".el", ".el.gz"].iter().find_map(|suffix| {
+                            entry
+                                .path
+                                .join(format!("{feature}{suffix}"))
+                                .canonicalize()
+                                .ok()
+                        })
+                    })
+                })
+                .as_ref()
+                == Some(&provider_path)
+        })
+    }
+
+    pub(crate) fn require_edit(&self, view: View, feature: &str) -> Option<Value> {
         let lines = self.lines(view.text);
         let top = forms(view.tree);
         let is_require = |form: &Form| {

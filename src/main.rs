@@ -98,14 +98,21 @@ enum Trust {
     },
 }
 
-fn check_file(path: &Path) -> io::Result<Value> {
+fn check_file(path: &Path, emacs: Option<&Path>) -> io::Result<Value> {
     let text = fs::read_to_string(path)?;
+    let catalog = match locate(emacs) {
+        Ok(path) => catalog::cache_dir()
+            .ok()
+            .and_then(|cache| Catalog::cached(&path, &cache).ok().flatten()),
+        Err(err) if emacs.is_some() => return Err(err),
+        Err(_) => None,
+    };
     Ok(json!({
         "File": path.to_string_lossy(),
         "LexicalBinding": elisp_header::lexical_cookie(&text).as_json(),
         "Lines": text.lines().count(),
         "Bytes": text.len(),
-        "Diagnostics": [],
+        "Diagnostics": lsp::check_source(&text, catalog.as_ref()),
     }))
 }
 
@@ -235,7 +242,7 @@ fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
                 None => Box::new(io::sink()),
             };
             let result = lsp::run(
-                io::stdin().lock(),
+                io::BufReader::new(io::stdin()),
                 io::stdout().lock(),
                 &mut log,
                 lsp::Options { emacs },
@@ -244,10 +251,7 @@ fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
             return Ok(result as u8);
         }
         Command::Check(Check::CheckFile { file, emacs }) => {
-            if cli.debug && emacs.is_some() {
-                eprintln!("This milestone runs without Emacs");
-            }
-            check_file(&file).map_err(classify_cli_error)?
+            check_file(&file, emacs.as_deref()).map_err(classify_cli_error)?
         }
         Command::Catalog(command) => catalog_command(command).map_err(classify_cli_error)?,
         Command::Trust(action) => {
@@ -266,6 +270,13 @@ fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
 }
 
 fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--elsmith-oracle")) {
+        let result = args.next().zip(args.next()).and_then(|(emacs, parent)| {
+            elsmith::oracle::supervise(&emacs, parent.to_str()?.parse().ok()?).ok()
+        });
+        return ExitCode::from(u8::from(result != Some(true)));
+    }
     let cli = match parse() {
         Ok(cli) => cli,
         Err(err) => {

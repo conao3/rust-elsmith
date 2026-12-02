@@ -24,7 +24,7 @@
 
 # Elsmith
 
-Elsmith implements milestone M2. It parses Emacs Lisp into a lossless syntax tree, analyzes Lisp-2 scopes and indexes the workspace. It answers these requests over stdio:
+Elsmith implements milestone M3. It parses Emacs Lisp into a lossless syntax tree, analyzes Lisp-2 scopes and indexes the workspace. It answers these requests over stdio:
 
 - `textDocument/completion` and `completionItem/resolve` offer local bindings, workspace definitions and the Emacs catalog. The candidates depend on the context: a function, a variable, a keyword, a quoted symbol or a feature after `require`. Resolving a workspace definition whose feature the file does not require yet adds `(require 'FEATURE)` when the client lists `additionalTextEdits` in `completionItem.resolveSupport.properties`.
 - `textDocument/hover` shows the argument list, the role of the symbol, where it is defined and the docstring as Markdown or plain text.
@@ -35,9 +35,9 @@ Elsmith implements milestone M2. It parses Emacs Lisp into a lossless syntax tre
 - `textDocument/definition`, `declaration` and `references` cross files. The text of an open buffer, saved or not, takes precedence over the file on disk. Standard library definitions open from a decompressed copy of the `.el.gz` file. A C primitive or variable opens at its definition when the C source of that Emacs is installed. Otherwise the definition result is empty, and hover still shows the argument list, the C file name and the docstring.
 - `textDocument/documentSymbol`, `documentHighlight`, `foldingRange` and `selectionRange` work within one file.
 
-The parser reads the full Emacs reader syntax, recovers from broken input and preserves every byte of the source. It re-parses edits incrementally and stops at the first unchanged top-level form. Diagnostics, code actions, rename and formatting belong to later milestones.
+The parser reads the full Emacs reader syntax, recovers from broken input and preserves every byte of the source. It re-parses edits incrementally and stops at the first unchanged top-level form.
 
-The Rust executable runs with no Emacs or Lean installation. Without Emacs, every request still works on the open buffers and the workspace index. Lean proves the rules for positions, replacements, the lifecycle, capabilities, the `lexical-binding` cookie, symbol resolution and the active signature parameter. [leanfran](https://github.com/conao3/lean-leanfran) compiles these rules into the executable. Verification also relies on the code generator, Rust's parser, framing and JSON adapters, the atomic response claim, and filesystem canonicalization. Tests cover those integration points. They parse the Emacs 31.1 `lisp/` tree, apply random edits, compare symbol roles with Emacs `elisp-scope` and run live sessions with [lsp-touchstone](https://github.com/conao3/rust-lsp-touchstone).
+The Rust executable runs with no Emacs or Lean installation. Without Emacs, static features use the open buffers and the workspace index. Lean proves the rules for positions, replacements, the lifecycle, capabilities, the `lexical-binding` cookie, symbol resolution, the active signature parameter and diagnostic snapshot acceptance. [leanfran](https://github.com/conao3/lean-leanfran) compiles these rules into the executable. Verification also relies on the code generator, Rust's parser, framing and JSON adapters, the atomic response claim, and filesystem canonicalization. Tests cover those integration points. They parse the Emacs 31.1 `lisp/` tree, apply random edits, compare symbol roles with Emacs `elisp-scope` and run live sessions with [lsp-touchstone](https://github.com/conao3/rust-lsp-touchstone).
 
 ## Emacs catalog
 
@@ -91,7 +91,7 @@ elsmith trust remove-root --path DIR
 
 Use `--output json|text|table` for CLI reports. JSON is the default. `--debug` logs to stderr when no server log file is selected. `--version` prints the version, and a trailing `help` shows command help.
 
-`check-file` reports `File`, `LexicalBinding`, `Lines`, `Bytes` and `Diagnostics`. `LexicalBinding` follows the cookie scanner of Emacs 31.1 `load`. The cookie must sit in a comment on the first line, or on the second line after a shebang. `nil` gives `false`, any other value gives `true`, and a missing cookie gives `null`. A `Local Variables:` block at the end of the file is ignored. M2 returns an empty diagnostics array.
+`check-file` reports `File`, `LexicalBinding`, `Lines`, `Bytes` and `Diagnostics`. `LexicalBinding` follows the cookie scanner of Emacs 31.1 `load`. The cookie must sit in a comment on the first line, or on the second line after a shebang. `nil` gives `false`, any other value gives `true`, and a missing cookie gives `null`. A `Local Variables:` entry for this setting produces a warning. `Diagnostics` contains the static findings with zero-based UTF-16 positions. Symbol checks also use the cached Emacs catalog when available.
 
 `build-catalog` and `show-catalog` report the Emacs path, version, cache file, standard library cache directory and the number of functions, primitives, special forms, macros, autoloads, variables, features and libraries. `build-catalog` also reports whether it reused the cache and how long it took. `show-catalog` exits with 254 when no catalog is cached.
 
@@ -103,7 +103,15 @@ The user manages trust with `elsmith trust add-root` and `elsmith trust remove-r
 
 Each workspace root must match a canonical directory in the list. Resolved file and dependency targets must also lie inside a trusted canonical root, including targets reached through symbolic links. The server tracks an epoch that advances when it observes a revocation. Changes to trust come exclusively from the user allowlist. Initialization options, configuration notifications, project files and execute commands have no trust authority.
 
-Trust delegates permission to execute project code when a future evaluator is enabled. Grant it only to projects and dependencies you are willing to execute. The catalog job runs without trust because it uses only a user-chosen Emacs binary in an isolated directory and loads no project file.
+Trust delegates permission to execute project code during byte compilation, linting and macro expansion. Grant it only to projects and dependencies you are willing to execute. Each job has its own temporary directory, a cleared environment and a ten-second time limit. Revocation stops running jobs and clears their diagnostics and macro expansions. The catalog job uses only the user-chosen Emacs binary and standard libraries, so it runs in untrusted workspaces as well.
+
+## Diagnostics and code actions
+
+Syntax errors, arity mismatches, unused lexical locals, unknown symbols and footer-only `lexical-binding` are checked as you edit. When a trusted document is saved, one disposable Emacs process runs the byte compiler, Checkdoc and package-lint if the package is available. The server waits for imported open buffers to match their saved files. Rapid saves are grouped and the newest eligible snapshot enters the queue. Pull-capable clients receive document and workspace diagnostic reports. Other clients receive push notifications, including an empty list when findings clear.
+
+Code actions can prefix an unused lexical local with `_` or insert a `require` for a uniquely resolved feature. Adding or moving a `lexical-binding` cookie is an explicit refactor because it can change how the file executes.
+
+To expand a project macro, call `workspace/executeCommand` with command `elsmith.expandMacro` and one argument containing `uri` and the LSP `position` of the macro name in a call. In a trusted workspace with saved dependencies, the result contains `once` and `all` with the expansions from `macroexpand-1` and `macroexpand-all`. Elsmith caches the result until the diagnostic snapshot changes.
 
 ## Development
 
@@ -116,4 +124,4 @@ nix develop --command make check-protocol
 nix build
 ```
 
-`make check` runs formatting, Clippy, Lean proof checking and Rust tests. Stage the generated `lean/` and `.leanfran/cache/` files before this check. The tests parse every `.el` and `.el.gz` file of the devShell Emacs, so the check requires Emacs. `make corpus` prints the corpus statistics. `make audit` checks for gaps in the theorems with leanassay. `make check-protocol` records a strict-client session and two proxy sessions in `test-out/`. One proxy session declares no client capabilities, and the other declares UTF-8 positions, Markdown and resolve support. Every report must have zero errors and zero warnings. `make scope-oracle` regenerates `tests/fixtures/scope/expected.json` with Emacs `elisp-scope`, and `make lexical-oracle` regenerates the `lexical-binding` fixtures.
+`make check` runs formatting, Clippy, Lean proof checking and Rust tests. Stage the generated `lean/` and `.leanfran/cache/` files before this check. The tests parse every `.el` and `.el.gz` file of the devShell Emacs, so the check requires Emacs. `make corpus` prints the corpus statistics. `make audit` checks for gaps in the theorems with leanassay. `make check-protocol` records a strict-client session and two proxy sessions in `test-out/`. One proxy session declares only push diagnostic support. The other exercises pull diagnostics, UTF-8 positions, Markdown and resolve support. Every report must have zero errors and zero warnings. `make scope-oracle` regenerates `tests/fixtures/scope/expected.json` with Emacs `elisp-scope`, and `make lexical-oracle` regenerates the `lexical-binding` fixtures.

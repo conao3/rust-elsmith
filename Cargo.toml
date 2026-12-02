@@ -10,6 +10,7 @@ repository = "https://github.com/conao3/rust-elsmith"
 clap = { version = "4", features = ["derive", "env"] }
 flate2 = "1"
 ignore = "0.4"
+libc = "0.2"
 leanfran = { version = "=0.15.0", default-features = false }
 notify = "9"
 serde = { version = "1", features = ["derive"] }

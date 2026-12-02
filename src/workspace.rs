@@ -227,14 +227,16 @@ impl Workspace {
                 continue;
             }
             match FileIndex::read(&path, dependency) {
+                Some(file)
+                    if self.files.get(&path).is_some_and(|old| {
+                        old.text == file.text && old.dependency == file.dependency
+                    }) => {}
                 Some(file) => {
                     self.files.insert(path, file);
+                    updated += 1;
                 }
-                None => {
-                    self.files.remove(&path);
-                }
+                None => updated += usize::from(self.files.remove(&path).is_some()),
             }
-            updated += 1;
         }
         updated
     }

@@ -1,6 +1,6 @@
 # Development
 
-Elsmith is an Emacs Lisp language server. The M2 executable synchronizes text over stdio, parses it into a lossless syntax tree, resolves Lisp-2 symbol identities and indexes the workspace. It answers navigation, completion, hover, signature help, semantic token, inlay hint and workspace symbol requests. It reads an Emacs catalog extracted by an isolated `emacs -Q --batch`, reads the `lexical-binding` cookie and manages the user trust list.
+Elsmith is an Emacs Lisp language server. The executable synchronizes text over stdio, parses it into a lossless syntax tree, resolves Lisp-2 symbol identities and indexes the workspace. It answers navigation, completion, hover, signature help, semantic token, inlay hint and workspace symbol requests. It reads an Emacs catalog extracted by an isolated `emacs -Q --batch`, reads the `lexical-binding` cookie and manages the user trust list.
 
 - Use English for code, tests, commit messages and documentation.
 - Keep pure protocol and editing rules in Lean and call the generated Rust functions from the server.
@@ -11,6 +11,14 @@ Elsmith is an Emacs Lisp language server. The M2 executable synchronizes text ov
 - Stage `lean/` and `.leanfran/cache/` with any source change to a `lean!` block.
 - Add a useful theorem and a leanassay test in the same change as a new Rust-called generated function.
 - Preserve the user allowlist as the sole authority for workspace trust.
+
+## Diagnostics
+
+- Keep static diagnostics and code actions in Rust. Both diagnostic delivery paths check the same Lean generation rule. Open epochs identify each open of a URI, even when the editor reuses its document version.
+- Use push diagnostics for clients without pull support. Cleared push findings require an empty array. Send pull refresh requests only when the client declares refresh support.
+- Start the Emacs diagnostic and macro expansion jobs only for allowlisted workspace roots and resolved dependency targets. Defer jobs while imported buffers differ from disk. Run one job at a time with a ten-second deadline.
+- Use structured Emacs callbacks and a fresh temporary source snapshot. Keep compiled files out of the workspace, disable Checkdoc autofixes and distinguish package-lint availability from its findings.
+- Offer only exact, validated quick fixes. Adding or moving a `lexical-binding` cookie changes how the file runs and belongs to an explicit refactor.
 
 ## Lean proofs
 
@@ -27,6 +35,8 @@ Elsmith is an Emacs Lisp language server. The M2 executable synchronizes text ov
 `src/signature.rs` proves how a call argument maps to a parameter. An argument before the end of the positional parameters selects its own slot, `&rest` absorbs every later argument, and arguments beyond a fixed arity select nothing. After the positional slots, `&key` arguments alternate between keyword and value, and the keyword before a value selects the parameter with that name. `parse_usage` reads the argument list from an Emacs usage string or a source arglist, and `active_parameter` calls the generated `activeParameter`.
 
 `src/semantic.rs` classifies each symbol with the role names of Emacs 31.1 `elisp-scope`. `tests/fixtures/scope/expected.json` holds the roles, positions and binder positions that `make scope-oracle` collects from Emacs. The test requires the same role and binder at every position Emacs reports. `extras.txt` pins the positions that only Elsmith reports, such as the body of `dolist` and the metadata of `defcustom`.
+
+`src/diagnostic_generation.rs` proves that diagnostics are accepted exactly when the document is open and all five generation fields match. It rejects close, reopen, edits, dependency changes, configuration changes and trust revocation. Rust tests exercise generation invalidation and Emacs process cleanup through stdio.
 
 The position and replacement proofs adapt the structural models from [lsp-touchstone](https://github.com/conao3/rust-lsp-touchstone), distributed under Apache-2.0.
 
@@ -58,6 +68,7 @@ The position and replacement proofs adapt the structural models from [lsp-touchs
 | `activeFrom` | 23 | 12 | 0 | 0 | 11 |
 | `keyIndex` | 16 | 13 | 0 | 0 | 3 |
 | `governingKey` | 9 | 4 | 0 | 0 | 5 |
+| `acceptDiagnostics` | 14 | 13 | 0 | 0 | 1 |
 
 Every function has zero untested and zero timed-out mutants. Untyped mutants are reported by leanassay as stillborn.
 

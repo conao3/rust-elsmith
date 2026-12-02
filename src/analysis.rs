@@ -202,6 +202,12 @@ pub struct Binder {
     pub dynamic: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct Import {
+    pub feature: Option<String>,
+    pub file: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Analysis {
     pub lexical: bool,
@@ -213,6 +219,7 @@ pub struct Analysis {
     pub constants: Vec<(usize, usize)>,
     pub ampersands: Vec<(usize, usize)>,
     pub symbols: Vec<(usize, usize, &'static str)>,
+    pub(crate) imports: Vec<Import>,
 }
 
 pub fn shorthands(text: &str) -> Vec<(String, String)> {
@@ -380,6 +387,23 @@ impl<'a> Walker<'a> {
         };
         let (name, constant) = symbol_name(&self.text[*start..*end], &self.shorthands)?;
         Some((name, constant, *start, *end))
+    }
+
+    fn literal_file(&self, form: &Form) -> Option<String> {
+        let Form::Atom {
+            kind: Kind::String,
+            start,
+            end,
+        } = *form
+        else {
+            return None;
+        };
+        let raw = self
+            .text
+            .get(start..end)?
+            .strip_prefix('"')?
+            .strip_suffix('"')?;
+        Some(unescape_string(raw))
     }
 
     fn head(&self, form: &Form) -> Option<String> {
@@ -1165,6 +1189,12 @@ impl<'a> Walker<'a> {
                 }
             }
             "autoload" => {
+                if let Some(file) = arg(1).and_then(|form| self.literal_file(form)) {
+                    self.out.imports.push(Import {
+                        feature: None,
+                        file,
+                    });
+                }
                 if let Some(target) = arg(0).and_then(Form::quoted) {
                     self.define(target, None, Space::Function, &head, Origin::Autoload, true);
                 }
@@ -1177,11 +1207,33 @@ impl<'a> Walker<'a> {
                     self.define(feature, None, Space::Feature, &head, Origin::Direct, false);
                 }
             }
-            "require"
-            | "featurep"
-            | "with-eval-after-load"
-            | "eval-after-load"
-            | "unload-feature" => {
+            "require" => {
+                let feature = arg(0)
+                    .and_then(Form::quoted)
+                    .and_then(|form| self.symbol(form))
+                    .map(|(name, ..)| name);
+                if let Some(file) = arg(1)
+                    .and_then(|form| self.literal_file(form))
+                    .or_else(|| feature.clone())
+                {
+                    self.out.imports.push(Import { feature, file });
+                }
+                if let Some(feature) = arg(0) {
+                    self.space_value(feature, Space::Feature);
+                }
+                self.body(rest.get(1..).unwrap_or_default());
+            }
+            "load" | "load-file" => {
+                if let Some(file) = arg(0).and_then(|form| self.literal_file(form)) {
+                    self.out.imports.push(Import {
+                        feature: None,
+                        file,
+                    });
+                }
+                self.occurrence(first, Space::Function, Role::Reference);
+                self.body(rest);
+            }
+            "featurep" | "with-eval-after-load" | "eval-after-load" | "unload-feature" => {
                 if let Some(feature) = arg(0) {
                     self.space_value(feature, Space::Feature);
                 }

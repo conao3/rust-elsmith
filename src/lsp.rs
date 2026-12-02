@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,6 +20,8 @@ use crate::project::{self, UserConfig};
 use crate::semantic;
 use crate::trust::{self, Trust};
 use crate::workspace::Workspace;
+
+mod diagnostics;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -90,6 +94,9 @@ struct Server<'a> {
     parsed: ParsedCache,
     semantic: HashMap<String, (String, Vec<u32>)>,
     result_ids: u64,
+    diagnostics: diagnostics::Diagnostics,
+    outbox: Vec<Value>,
+    reload_environment: bool,
 }
 
 impl<'a> Server<'a> {
@@ -119,6 +126,9 @@ impl<'a> Server<'a> {
             parsed: ParsedCache::default(),
             semantic: HashMap::new(),
             result_ids: 0,
+            diagnostics: diagnostics::Diagnostics::default(),
+            outbox: Vec::new(),
+            reload_environment: false,
         }
     }
 
@@ -196,14 +206,58 @@ impl<'a> Server<'a> {
         }));
     }
 
+    fn loaders_ready(&self) -> bool {
+        self.catalog.get().is_some() && self.workspace.get().is_some()
+    }
+
     fn ensure_loaded(&mut self) {
+        let ready = self.loaders_ready();
         self.catalog.finish(self.log);
         self.workspace.finish(self.log);
         if let Some(workspace) = self.workspace.get_mut() {
             for path in self.pending_changes.drain(..) {
                 workspace.mark_changed(path);
             }
-            workspace.refresh();
+            let updated = workspace.refresh();
+            if updated > 0 {
+                self.dependencies_changed();
+                return;
+            }
+        }
+        if !ready && self.loaders_ready() {
+            self.update_static_diagnostics();
+        }
+    }
+
+    fn tick(&mut self) {
+        if !request_allowed(self.phase) {
+            return;
+        }
+        self.check_trust(false);
+        self.refresh_loaded();
+        self.poll_oracle();
+    }
+
+    fn refresh_loaded(&mut self) {
+        if let Loader::Running(handle) = &self.catalog
+            && handle.is_finished()
+        {
+            self.catalog.finish(self.log);
+            self.update_static_diagnostics();
+        }
+        if let Loader::Running(handle) = &self.workspace
+            && handle.is_finished()
+        {
+            self.workspace.finish(self.log);
+            self.update_static_diagnostics();
+        }
+        if self.loaders_ready() {
+            if std::mem::take(&mut self.reload_environment) {
+                self.start_loaders();
+                self.update_static_diagnostics();
+            } else {
+                self.ensure_loaded();
+            }
         }
     }
 
@@ -269,7 +323,7 @@ impl<'a> Server<'a> {
         self.refresh_trust();
         self.client = capabilities.clone();
         let session = capabilities::negotiate(capabilities);
-        let result = json!({
+        let mut result = json!({
             "capabilities": {
                 "positionEncoding": session.encoding,
                 "textDocumentSync": {
@@ -302,10 +356,25 @@ impl<'a> Server<'a> {
                     "full": {"delta": true}
                 },
                 "inlayHintProvider": {"resolveProvider": true},
-                "workspaceSymbolProvider": true
+                "workspaceSymbolProvider": true,
+                "executeCommandProvider": {"commands": ["elsmith.expandMacro"]}
             },
             "serverInfo": {"name": "elsmith", "version": env!("CARGO_PKG_VERSION")}
         });
+        if self.pull_diagnostics() {
+            result["capabilities"]["diagnosticProvider"] = json!({
+                "identifier": "elsmith", "interFileDependencies": true, "workspaceDiagnostics": true
+            });
+        }
+        if self
+            .client
+            .pointer("/textDocument/codeAction/codeActionLiteralSupport")
+            .is_some_and(Value::is_object)
+        {
+            result["capabilities"]["codeActionProvider"] = json!({
+                "codeActionKinds": ["quickfix", "refactor.rewrite"], "resolveProvider": true
+            });
+        }
         self.session = Some(session);
         self.start_loaders();
         Ok(result)
@@ -322,8 +391,26 @@ impl<'a> Server<'a> {
             return Err((-32002, "The server is not initialized"));
         }
         match method {
-            "shutdown" if empty_params(&params) && self.enter(Event::Shutdown) => Ok(Value::Null),
+            "shutdown" if empty_params(&params) && self.enter(Event::Shutdown) => {
+                self.stop_oracle((-32800, "The server has shut down"));
+                Ok(Value::Null)
+            }
             "shutdown" => Err((-32602, "Invalid shutdown parameters")),
+            "textDocument/diagnostic" => {
+                self.check_trust(false);
+                self.refresh_loaded();
+                self.diagnostic_request(&params)
+            }
+            "workspace/diagnostic" => {
+                self.check_trust(false);
+                self.refresh_loaded();
+                self.workspace_diagnostics(&params)
+            }
+            "textDocument/codeAction" => {
+                self.refresh_loaded();
+                self.code_actions(&params)
+            }
+            "codeAction/resolve" => self.resolve_code_action(params),
             "textDocument/documentSymbol"
             | "textDocument/documentHighlight"
             | "textDocument/foldingRange"
@@ -520,43 +607,66 @@ impl<'a> Server<'a> {
             return None;
         }
         match method {
-            "textDocument/didOpen" => {
-                self.check_sync(method, |server| server.documents.open(params))
-            }
-            "textDocument/didChange" => self.check_sync(method, |server| {
-                let encoding = capabilities::position_encoding(server.session.as_ref()?);
-                server.documents.change(params, encoding)
-            }),
-            "textDocument/didSave" => {
-                if let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) {
-                    self.mark_changed(uri);
+            "textDocument/didOpen"
+            | "textDocument/didChange"
+            | "textDocument/didSave"
+            | "textDocument/didClose" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let applied = match method {
+                    "textDocument/didOpen" => self.documents.open(params),
+                    "textDocument/didChange" => {
+                        let encoding = capabilities::position_encoding(self.session.as_ref()?);
+                        self.documents.change(params, encoding)
+                    }
+                    "textDocument/didSave" => self.documents.save(params),
+                    "textDocument/didClose" => self.documents.close(params),
+                    _ => unreachable!(),
+                };
+                if let (Some(uri), Some(())) = (uri, applied) {
+                    match method {
+                        "textDocument/didOpen" => self.diagnostic_open(&uri),
+                        "textDocument/didChange" => self.diagnostic_change(&uri),
+                        "textDocument/didSave" => {
+                            self.mark_changed(&uri);
+                            self.diagnostic_save(&uri);
+                        }
+                        "textDocument/didClose" => {
+                            self.semantic.remove(&uri);
+                            self.mark_changed(&uri);
+                            self.diagnostic_close(&uri);
+                        }
+                        _ => unreachable!(),
+                    }
+                } else {
+                    let _ = writeln!(self.log, "Ignored invalid {method} notification");
                 }
-                self.check_sync(method, |server| server.documents.save(params))
-            }
-            "textDocument/didClose" => {
-                if let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) {
-                    self.semantic.remove(uri);
-                    self.mark_changed(uri);
-                }
-                self.check_sync(method, |server| server.documents.close(params))
             }
             "workspace/didChangeWatchedFiles" => {
                 if let Some(changes) = params.get("changes").and_then(Value::as_array) {
-                    let uris: Vec<String> = changes
+                    for uri in changes
                         .iter()
-                        .filter_map(|change| {
-                            change.get("uri").and_then(Value::as_str).map(str::to_owned)
-                        })
-                        .collect();
-                    for uri in uris {
-                        self.mark_changed(&uri);
+                        .filter_map(|change| change.get("uri").and_then(Value::as_str))
+                    {
+                        self.mark_changed(uri);
                     }
+                    self.dependencies_changed();
                 }
             }
-            "workspace/didChangeConfiguration" => self.refresh_trust(),
+            "workspace/didChangeConfiguration" => self.diagnostic_config_changed(),
+            "window/workDoneProgress/cancel" => {
+                if let Some(token) = params.get("token").and_then(Value::as_str) {
+                    self.cancel_oracle(None, Some(token));
+                }
+            }
             "$/cancelRequest" => {
                 let value = params.get("id")?;
                 let id = serde_json::from_value(value.clone()).ok()?;
+                if self.cancel_oracle(Some(&id), None) {
+                    return None;
+                }
                 if matches!(
                     self.pending.remove(&id)?.claim(true),
                     Some(Reply::Cancelled)
@@ -576,17 +686,19 @@ impl<'a> Server<'a> {
         None
     }
 
-    fn check_sync(&mut self, method: &str, apply: impl FnOnce(&mut Self) -> Option<()>) {
-        if apply(self).is_none() {
-            let _ = writeln!(self.log, "Ignored invalid {method} notification");
-        }
-    }
-
     fn dispatch(&mut self, message: Value) -> Dispatch {
         let raw_id = message.get("id");
         let id = raw_id.and_then(|value| serde_json::from_value::<Id>(value.clone()).ok());
         let valid_id = id.as_ref().and(raw_id).unwrap_or(&Value::Null);
         let method = message.get("method").and_then(Value::as_str);
+        if method.is_none()
+            && message.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+            && (message.get("result").is_some() ^ message.get("error").is_some())
+            && let Some(Id::String(id)) = &id
+            && self.diagnostic_response(id, message.get("result").is_some_and(Value::is_null))
+        {
+            return Dispatch::Continue;
+        }
         if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
             || method.is_none()
             || (raw_id.is_some() && id.is_none())
@@ -599,7 +711,19 @@ impl<'a> Server<'a> {
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         if let Some(id) = id {
             self.pending.insert(id.clone(), Request::default());
-            let response = match self.request(method, params) {
+            let result = if method == "workspace/executeCommand"
+                && params.get("command").and_then(Value::as_str) == Some("elsmith.expandMacro")
+                && request_allowed(self.phase)
+            {
+                match self.expand_macro(&params, id.clone(), valid_id.clone()) {
+                    Ok(None) => return Dispatch::Continue,
+                    Ok(Some(result)) => Ok(result),
+                    Err(err) => Err(err),
+                }
+            } else {
+                self.request(method, params)
+            };
+            let response = match result {
                 Ok(result) => json!({"jsonrpc": "2.0", "id": valid_id, "result": result}),
                 Err((code, message)) => error(valid_id, code, message),
             };
@@ -657,21 +781,86 @@ fn workspace_roots(params: &Value) -> Vec<PathBuf> {
     }
 }
 
+pub fn check_source(text: &str, catalog: Option<&Catalog>) -> Vec<Value> {
+    let tree = crate::syntax::Tree::parse_str(text);
+    let analysis = crate::analysis::analyze(text, &tree);
+    let view = crate::intel::View {
+        uri: "untitled:check-file",
+        text,
+        tree: &tree,
+        analysis: &analysis,
+    };
+    let world = World {
+        documents: &Documents::default(),
+        workspace: None,
+        catalog,
+        cache: None,
+        parsed: &ParsedCache::default(),
+        encoding: crate::position::Encoding::Utf16,
+        client: &Value::Null,
+    };
+    crate::diagnostics::collect(&world, view)
+        .0
+        .into_iter()
+        .map(|diagnostic| {
+            let item = diagnostic.value;
+            json!({
+                "Severity": if item["severity"] == 1 { "error" } else { "warning" },
+                "Source": item["source"],
+                "Code": item["code"],
+                "Line": item["range"]["start"]["line"],
+                "Character": item["range"]["start"]["character"],
+                "Message": item["message"]
+            })
+        })
+        .collect()
+}
+
 pub fn run(
-    mut input: impl BufRead,
+    mut input: impl BufRead + Send + 'static,
     mut output: impl Write,
     log: &mut dyn Write,
     options: Options,
 ) -> io::Result<i32> {
+    let (sender, receiver) = mpsc::sync_channel(16);
+    std::thread::spawn(move || {
+        loop {
+            let frame = framing::read(&mut input);
+            let done = !matches!(frame, Ok(Some(_)));
+            if sender.send(frame).is_err() || done {
+                break;
+            }
+        }
+    });
     let mut server = Server::new(log, options);
-    while let Some(frame) = framing::read(&mut input)? {
-        match serde_json::from_slice::<Value>(&frame) {
-            Ok(message) => match server.dispatch(message) {
-                Dispatch::Continue => {}
-                Dispatch::Reply(response) => framing::write(&mut output, &response)?,
-                Dispatch::Exit(code) => return Ok(code),
-            },
-            Err(_) => framing::write(&mut output, &error(&Value::Null, -32700, "Parse error"))?,
+    let interval = Duration::from_millis(50);
+    let mut next_tick = Instant::now() + interval;
+    loop {
+        match receiver.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
+            Ok(frame) => {
+                let Some(frame) = frame? else {
+                    break;
+                };
+                match serde_json::from_slice::<Value>(&frame) {
+                    Ok(message) => match server.dispatch(message) {
+                        Dispatch::Continue => {}
+                        Dispatch::Reply(response) => framing::write(&mut output, &response)?,
+                        Dispatch::Exit(code) => return Ok(code),
+                    },
+                    Err(_) => {
+                        framing::write(&mut output, &error(&Value::Null, -32700, "Parse error"))?
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if Instant::now() >= next_tick {
+            server.tick();
+            next_tick = Instant::now() + interval;
+        }
+        for message in server.outbox.drain(..) {
+            framing::write(&mut output, &message)?;
         }
     }
     Ok(1)
