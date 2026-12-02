@@ -1,10 +1,12 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="Elsmith, an Emacs Lisp language server" width="880">
+  <img src="docs/assets/banner.png" alt="elsmith: A fast Emacs Lisp language server written in Rust" width="880">
 </p>
 
-<p align="center"><strong>An Emacs Lisp language server with Lean-proved protocol and editing rules</strong></p>
+<p align="center"><strong>A fast Emacs Lisp language server written in Rust</strong></p>
 
 <p align="center">
+  <a href="https://crates.io/crates/elsmith"><img src="https://img.shields.io/crates/v/elsmith" alt="crates.io"></a>
+  <a href="https://github.com/conao3/rust-elsmith/releases"><img src="https://img.shields.io/github/v/release/conao3/rust-elsmith" alt="GitHub release"></a>
   <a href="https://github.com/conao3/rust-elsmith/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-elsmith/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-elsmith" alt="License: Apache-2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-edition%202024-orange" alt="Rust edition 2024"></a>
