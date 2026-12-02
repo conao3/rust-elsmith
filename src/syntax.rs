@@ -684,7 +684,7 @@ fn coding_value(line: &[u8]) -> Option<&[u8]> {
     Some(&value[..end])
 }
 
-fn detect_coding(bytes: &[u8]) -> Coding {
+pub(crate) fn coding_cookie(bytes: &[u8]) -> Option<&[u8]> {
     let mut lines = bytes.split(|byte| *byte == b'\n');
     let first = lines.next().unwrap_or_default();
     let header = if first.starts_with(b"#!") {
@@ -706,7 +706,11 @@ fn detect_coding(bytes: &[u8]) -> Coding {
                 .take_while(|line| !line.windows(4).any(|window| window == b"End:"))
                 .find_map(coding_value)
         });
-    match header.or(trailer) {
+    header.or(trailer)
+}
+
+fn detect_coding(bytes: &[u8]) -> Coding {
+    match coding_cookie(bytes) {
         Some(value) if value.to_ascii_lowercase().windows(4).any(|w| w == b"big5") => Coding::Big5,
         _ => Coding::Utf8,
     }

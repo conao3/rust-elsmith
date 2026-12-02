@@ -97,6 +97,8 @@ struct Params<D> {
 #[derive(Deserialize)]
 struct Open {
     uri: String,
+    #[serde(rename = "languageId")]
+    language_id: Option<String>,
     version: i32,
     text: String,
 }
@@ -123,7 +125,25 @@ struct Identifier {
 impl Documents {
     pub(crate) fn open(&mut self, params: Value) -> Option<()> {
         let params: Params<Open> = serde_json::from_value(params).ok()?;
-        let Open { uri, version, text } = params.document;
+        let Open {
+            uri,
+            language_id,
+            version,
+            text,
+        } = params.document;
+        let parsed = url::Url::parse(&uri).ok()?;
+        let extension = std::path::Path::new(parsed.path())
+            .extension()
+            .and_then(|extension| extension.to_str());
+        if matches!(extension, Some("lisp" | "asd" | "cl"))
+            || language_id.as_deref().is_some_and(|id| match id {
+                "emacs-lisp" | "elisp" => false,
+                "lisp" => extension != Some("el"),
+                _ => true,
+            })
+        {
+            return None;
+        }
         let std::collections::hash_map::Entry::Vacant(document) = self.0.entry(uri) else {
             return None;
         };

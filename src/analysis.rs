@@ -72,6 +72,32 @@ pub fn forms(tree: &Tree) -> Vec<Form> {
     out
 }
 
+pub(crate) fn form_at_range(tree: &Tree, range: (usize, usize)) -> Option<Form> {
+    fn find(node: &Node, start: usize, range: (usize, usize), depth: usize) -> Option<Form> {
+        if node.kind != Kind::Root && (start, start + node.len) == range {
+            return build(node, start, depth);
+        }
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let mut offset = start;
+        for child in &node.children {
+            let end = offset + child.len;
+            if offset <= range.0 && range.1 <= end {
+                return find(
+                    child,
+                    offset,
+                    range,
+                    depth + usize::from(node.kind != Kind::Root),
+                );
+            }
+            offset = end;
+        }
+        None
+    }
+    find(&tree.root, 0, range, 0)
+}
+
 fn build(node: &Node, start: usize, depth: usize) -> Option<Form> {
     if node.kind.is_trivia() {
         return None;
@@ -208,6 +234,13 @@ pub(crate) struct Import {
     pub file: String,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LocalFunction {
+    pub binder: usize,
+    pub range: (usize, usize),
+    pub body_start: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Analysis {
     pub lexical: bool,
@@ -220,6 +253,11 @@ pub struct Analysis {
     pub ampersands: Vec<(usize, usize)>,
     pub symbols: Vec<(usize, usize, &'static str)>,
     pub(crate) imports: Vec<Import>,
+    pub(crate) calls: Vec<usize>,
+    pub(crate) unmodeled_calls: Vec<(usize, (usize, usize))>,
+    pub(crate) keyword_binders: HashSet<usize>,
+    pub(crate) opaque: Vec<(usize, usize)>,
+    pub(crate) local_functions: Vec<LocalFunction>,
 }
 
 pub fn shorthands(text: &str) -> Vec<(String, String)> {
@@ -294,7 +332,10 @@ fn unescape_string(text: &str) -> String {
     out
 }
 
-fn symbol_name(surface: &str, shorthands: &[(String, String)]) -> Option<(String, bool)> {
+pub(crate) fn symbol_name(
+    surface: &str,
+    shorthands: &[(String, String)],
+) -> Option<(String, bool)> {
     if surface.starts_with("#:") {
         return None;
     }
@@ -322,6 +363,10 @@ fn symbol_name(surface: &str, shorthands: &[(String, String)]) -> Option<(String
     }
     let constant = name.is_empty() || name == "nil" || name == "t" || name.starts_with(':');
     Some((name, constant))
+}
+
+pub(crate) fn macro_definition(kind: &str) -> bool {
+    matches!(kind, "defmacro" | "cl-defmacro" | "define-inline")
 }
 
 fn lean_namespace(space: Space) -> Option<Namespace> {
@@ -517,6 +562,41 @@ impl<'a> Walker<'a> {
         });
     }
 
+    fn bind_function(&mut self, name: &Form, range: (usize, usize), body_start: usize) {
+        let id = self.out.binders.len();
+        self.bind(name, Space::Function);
+        if self.out.binders.len() > id {
+            self.out.local_functions.push(LocalFunction {
+                binder: id,
+                range,
+                body_start,
+            });
+        }
+    }
+
+    fn function_call(&mut self, form: &Form) -> Option<usize> {
+        let index = self.out.occurrences.len();
+        self.occurrence(form, Space::Function, Role::Reference)?;
+        self.out.calls.push(index);
+        Some(index)
+    }
+
+    fn literal_cell(&mut self, form: &Form, space: Space, role: Role) {
+        if let Some((name, false, start, end)) = self.symbol(form) {
+            self.out.occurrences.push(Occurrence {
+                start,
+                end,
+                surface: self.text[start..end].to_owned(),
+                name,
+                space,
+                role,
+                binder: None,
+                dynamic: space == Space::Value,
+                certain: self.certain,
+            });
+        }
+    }
+
     fn define(
         &mut self,
         token: &Form,
@@ -616,21 +696,50 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn function_value(&mut self, form: &Form) {
-        if let Some(inner) = form.quoted()
-            && let Some((..)) = self.symbol(inner)
-        {
+    fn quoted_symbol<'f>(&self, form: &'f Form) -> Option<(&'f Form, bool)> {
+        let (target, lexical) = if let Some(inner) = form.quoted() {
+            (
+                inner,
+                matches!(
+                    form,
+                    Form::Prefixed {
+                        prefix: Kind::Function,
+                        ..
+                    }
+                ),
+            )
+        } else {
+            let [head, target] = form.items()? else {
+                return None;
+            };
+            let lexical = match self.symbol(head)?.0.as_str() {
+                "function" => true,
+                "quote" => false,
+                _ => return None,
+            };
+            (target, lexical)
+        };
+        self.symbol(target)?;
+        Some((target, lexical))
+    }
+
+    fn function_value(&mut self, form: &Form) -> Option<usize> {
+        let Some((inner, lexical)) = self.quoted_symbol(form) else {
+            self.eval(form);
+            return None;
+        };
+        let site = self.out.occurrences.len();
+        if lexical {
             self.occurrence(inner, Space::Function, Role::Reference);
         } else {
-            self.eval(form);
+            self.literal_cell(inner, Space::Function, Role::Reference);
         }
+        (site < self.out.occurrences.len()).then_some(site)
     }
 
     fn variable_value(&mut self, form: &Form) {
-        if let Some(inner) = form.quoted()
-            && self.symbol(inner).is_some()
-        {
-            self.occurrence(inner, Space::Value, Role::Reference);
+        if let Some((inner, _)) = self.quoted_symbol(form) {
+            self.literal_cell(inner, Space::Value, Role::Reference);
         } else {
             self.eval(form);
         }
@@ -689,6 +798,14 @@ impl<'a> Walker<'a> {
         }
     }
 
+    fn bind_parameter(&mut self, form: &Form, implicit_keyword: bool) {
+        let id = self.out.binders.len();
+        self.bind(form, Space::Value);
+        if implicit_keyword && self.out.binders.len() > id {
+            self.out.keyword_binders.insert(id);
+        }
+    }
+
     fn args(&mut self, forms: &[Form], kind: ArgList) {
         let mut section = "";
         for form in forms {
@@ -704,7 +821,7 @@ impl<'a> Walker<'a> {
                 continue;
             }
             match (kind, form) {
-                (_, Form::Atom { .. }) => self.bind(form, Space::Value),
+                (_, Form::Atom { .. }) => self.bind_parameter(form, section == "&key"),
                 (ArgList::Plain, _) => {}
                 (ArgList::Method, Form::List { items, .. }) if section.is_empty() => {
                     if let Some(first) = items.first() {
@@ -730,7 +847,7 @@ impl<'a> Walker<'a> {
                                     self.bind(var, Space::Value);
                                 }
                             }
-                            _ => self.bind(first, Space::Value),
+                            _ => self.bind_parameter(first, section == "&key"),
                         }
                     }
                     if let Some(default) = items.next() {
@@ -919,26 +1036,38 @@ impl<'a> Walker<'a> {
                 });
             }
             "cl-flet" | "cl-flet*" | "cl-labels" | "cl-macrolet" => {
+                if head == "cl-macrolet" {
+                    self.out.opaque.push(self.range);
+                }
                 self.scoped(|walker| {
                     if let Some(Form::List { items: defs, .. }) = arg(0) {
                         let recursive = head == "cl-labels";
-                        let mut names = Vec::new();
+                        let bind = |walker: &mut Self, def: &Form| {
+                            if let Some(name) = def.items().and_then(|parts| parts.first()) {
+                                let range = def.range();
+                                walker.bind_function(name, range, range.0);
+                            }
+                        };
+                        if recursive {
+                            for def in defs {
+                                bind(walker, def);
+                            }
+                        }
                         for def in defs {
                             let Some(parts) = def.items() else { continue };
-                            let Some(name) = parts.first() else { continue };
-                            if recursive || head == "cl-flet*" {
-                                walker.bind(name, Space::Function);
-                            } else {
-                                names.push(name);
-                            }
                             if parts.len() == 2 {
                                 walker.eval(&parts[1]);
                             } else {
                                 walker.lambda_with(parts, 1, ArgList::Cl);
                             }
+                            if head == "cl-flet*" {
+                                bind(walker, def);
+                            }
                         }
-                        for name in names {
-                            walker.bind(name, Space::Function);
+                        if !recursive && head != "cl-flet*" {
+                            for def in defs {
+                                bind(walker, def);
+                            }
                         }
                     }
                     walker.body(rest.get(1..).unwrap_or_default());
@@ -989,6 +1118,7 @@ impl<'a> Walker<'a> {
                 });
             }
             "named-let" => {
+                let range = self.range;
                 self.scoped(|walker| {
                     if let Some(Form::List {
                         items: bindings, ..
@@ -1003,7 +1133,8 @@ impl<'a> Walker<'a> {
                         }
                     }
                     if let Some(name) = arg(0) {
-                        walker.bind(name, Space::Function);
+                        let body_start = arg(2).map_or(range.1, |form| form.range().0);
+                        walker.bind_function(name, range, body_start);
                     }
                     if let Some(Form::List {
                         items: bindings, ..
@@ -1033,7 +1164,11 @@ impl<'a> Walker<'a> {
                         index == 1
                     };
                     if place && self.symbol(item).is_some() {
-                        self.occurrence(item, Space::Value, Role::Write);
+                        if matches!(head.as_str(), "setq-local" | "setq-default") {
+                            self.literal_cell(item, Space::Value, Role::Write);
+                        } else {
+                            self.occurrence(item, Space::Value, Role::Write);
+                        }
                     } else {
                         self.eval(item);
                     }
@@ -1230,7 +1365,7 @@ impl<'a> Walker<'a> {
                         file,
                     });
                 }
-                self.occurrence(first, Space::Function, Role::Reference);
+                self.function_call(first);
                 self.body(rest);
             }
             "featurep" | "with-eval-after-load" | "eval-after-load" | "unload-feature" => {
@@ -1353,9 +1488,18 @@ impl<'a> Walker<'a> {
                         } else {
                             bindings.iter().collect()
                         };
+                        let pairs: Vec<_> = pairs.into_iter().filter_map(Form::items).collect();
+                        if head == "pcase-let" {
+                            for pair in &pairs {
+                                if let Some(value) = pair.get(1) {
+                                    walker.eval(value);
+                                }
+                            }
+                        }
                         for pair in pairs {
-                            let Some(pair) = pair.items() else { continue };
-                            if let Some(value) = pair.get(1) {
+                            if head != "pcase-let"
+                                && let Some(value) = pair.get(1)
+                            {
                                 walker.eval(value);
                             }
                             if let Some(pattern) = pair.first() {
@@ -1391,7 +1535,30 @@ impl<'a> Walker<'a> {
                 {
                     self.out.symbols.push((start, end, role));
                 }
-                self.occurrence(first, Space::Function, Role::Reference);
+                if let Some(site) = self.function_call(first)
+                    && !matches!(
+                        head.as_str(),
+                        "if" | "when"
+                            | "unless"
+                            | "and"
+                            | "or"
+                            | "while"
+                            | "progn"
+                            | "prog1"
+                            | "prog2"
+                            | "catch"
+                            | "unwind-protect"
+                            | "save-excursion"
+                            | "save-restriction"
+                            | "save-current-buffer"
+                            | "save-match-data"
+                            | "with-current-buffer"
+                            | "with-temp-buffer"
+                            | "ignore-errors"
+                    )
+                {
+                    self.out.unmodeled_calls.push((site, self.range));
+                }
                 let previous = self.certain;
                 if known_macro {
                     self.certain = false;
@@ -1470,7 +1637,34 @@ impl<'a> Walker<'a> {
         };
         for (index, item) in rest.iter().enumerate() {
             if functions.contains(&index) {
-                self.function_value(item);
+                if let Some(site) = self.function_value(item)
+                    && index == 0
+                    && matches!(
+                        head,
+                        "funcall"
+                            | "apply"
+                            | "funcall-interactively"
+                            | "call-interactively"
+                            | "command-execute"
+                            | "mapcar"
+                            | "mapc"
+                            | "mapcan"
+                            | "mapconcat"
+                            | "cl-mapcar"
+                            | "seq-map"
+                            | "seq-do"
+                            | "seq-filter"
+                            | "seq-remove"
+                            | "seq-find"
+                            | "cl-remove-if"
+                            | "cl-remove-if-not"
+                            | "cl-find-if"
+                            | "cl-some"
+                            | "cl-every"
+                    )
+                {
+                    self.out.calls.push(site);
+                }
             } else if variables.contains(&index) || (head == "run-hooks") {
                 self.variable_value(item);
             } else if faces.contains(&index) {
@@ -1539,6 +1733,9 @@ impl<'a> Walker<'a> {
                         }
                     }
                     "and" | "or" => {
+                        if head == "or" {
+                            self.out.opaque.push(form.range());
+                        }
                         for item in rest {
                             self.pattern(item);
                         }
@@ -1578,11 +1775,11 @@ impl<'a> Walker<'a> {
                         }
                     }
                     "let" => {
-                        if let Some(pattern) = rest.first() {
-                            self.pattern(pattern);
-                        }
                         if let Some(expr) = rest.get(1) {
                             self.eval(expr);
+                        }
+                        if let Some(pattern) = rest.first() {
+                            self.pattern(pattern);
                         }
                     }
                     "quote" | "cl-type" | "rx" => {}
@@ -1603,7 +1800,7 @@ impl<'a> Walker<'a> {
                 }
             } else if let Some(first) = items.first() {
                 if self.symbol(first).is_some() {
-                    self.occurrence(first, Space::Function, Role::Reference);
+                    self.function_call(first);
                 } else {
                     self.eval(first);
                 }
@@ -2073,6 +2270,16 @@ pub fn can_rename_local(text: &str, tree: &Tree, offset: usize, new_name: &str) 
     let Some(target) = analysis.occurrence_at(offset) else {
         return false;
     };
+    can_rename_local_at(text, tree, &analysis, target, new_name)
+}
+
+pub(crate) fn can_rename_local_at(
+    text: &str,
+    tree: &Tree,
+    analysis: &Analysis,
+    target: &Occurrence,
+    new_name: &str,
+) -> bool {
     let Some(id) = target.binder else {
         return false;
     };

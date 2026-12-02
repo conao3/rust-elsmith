@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-use crate::analysis::{Analysis, Definition, Form, Role, Space, analyze, forms};
+use crate::analysis::{Analysis, Definition, Form, Role, Space, analyze, form_at_range, forms};
 use crate::catalog::{self, Catalog, Kind, Source};
 use crate::document::Documents;
 use crate::navigation::{self, Lines};
@@ -191,28 +191,6 @@ fn in_text(node: &Node, offset: usize, target: usize, text: &str) -> bool {
     false
 }
 
-fn find_form(items: &[Form], range: (usize, usize)) -> Option<&Form> {
-    for form in items {
-        let (start, end) = form.range();
-        if (start, end) == range {
-            return Some(form);
-        }
-        if start <= range.0 && range.1 <= end {
-            let inner = match form {
-                Form::List { items, .. } | Form::Vector { items, .. } => find_form(items, range),
-                Form::Prefixed {
-                    inner: Some(inner), ..
-                } => find_form(std::slice::from_ref(inner), range),
-                _ => None,
-            };
-            if inner.is_some() {
-                return inner;
-            }
-        }
-    }
-    None
-}
-
 fn atom_text<'t>(form: &Form, text: &'t str) -> &'t str {
     let (start, end) = form.range();
     &text[start..end]
@@ -275,8 +253,7 @@ fn usage_from_arglist(name: &str, arglist: &Form, text: &str) -> Option<String> 
 }
 
 fn definition_details(view: View, definition: &Definition) -> (Option<String>, Option<String>) {
-    let all = forms(view.tree);
-    let Some(Form::List { items, .. }) = find_form(&all, definition.range) else {
+    let Some(Form::List { items, .. }) = form_at_range(view.tree, definition.range) else {
         return (None, None);
     };
     let text = view.text;

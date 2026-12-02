@@ -63,6 +63,7 @@ pub fn requires(analysis: &Analysis) -> impl Iterator<Item = &str> {
 pub struct Workspace {
     pub environments: Vec<Environment>,
     files: BTreeMap<PathBuf, FileIndex>,
+    unindexed: HashSet<PathBuf>,
     roots: Vec<PathBuf>,
     dependency_dirs: Vec<PathBuf>,
     watched: HashSet<PathBuf>,
@@ -85,6 +86,7 @@ impl Workspace {
             let sink = Arc::clone(&changes);
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 if let Ok(event) = event
+                    && !matches!(event.kind, notify::EventKind::Access(_))
                     && let Ok(mut set) = sink.lock()
                 {
                     set.extend(event.paths);
@@ -98,6 +100,7 @@ impl Workspace {
         let mut workspace = Self {
             environments,
             files: BTreeMap::new(),
+            unindexed: HashSet::new(),
             roots,
             dependency_dirs: Vec::new(),
             watched: HashSet::new(),
@@ -142,7 +145,10 @@ impl Workspace {
                 Some(kind) if kind.is_dir() => self.watch(path),
                 Some(kind) if kind.is_file() && is_elisp(path) => {
                     if let Some(file) = FileIndex::read(path, false) {
+                        self.unindexed.remove(path);
                         self.files.insert(path.to_owned(), file);
+                    } else {
+                        self.unindexed.insert(path.to_owned());
                     }
                 }
                 _ => {}
@@ -232,13 +238,25 @@ impl Workspace {
                         old.text == file.text && old.dependency == file.dependency
                     }) => {}
                 Some(file) => {
+                    self.unindexed.remove(&path);
                     self.files.insert(path, file);
                     updated += 1;
                 }
-                None => updated += usize::from(self.files.remove(&path).is_some()),
+                None => {
+                    if !dependency && path.is_file() {
+                        self.unindexed.insert(path.clone());
+                    } else {
+                        self.unindexed.remove(&path);
+                    }
+                    updated += usize::from(self.files.remove(&path).is_some());
+                }
             }
         }
         updated
+    }
+
+    pub(crate) fn has_unindexed_sources(&self) -> bool {
+        self.unindexed.iter().any(|path| path.exists())
     }
 
     pub fn files(&self) -> impl Iterator<Item = &FileIndex> {

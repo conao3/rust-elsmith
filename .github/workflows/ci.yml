@@ -17,3 +17,4 @@ jobs:
       - run: nix develop --command make check
       - run: nix build
       - run: nix develop --command make check-protocol
+      - run: nix develop --command make check-editors

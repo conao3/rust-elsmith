@@ -1,4 +1,4 @@
-.PHONY: build check audit check-protocol corpus lexical-oracle scope-oracle bench-startup
+.PHONY: build check audit check-protocol check-editors corpus lexical-oracle scope-oracle bench-startup bench-slo
 
 EMACS_LISP = $$(emacs -Q --batch --eval '(princ (expand-file-name "../lisp" data-directory))')
 
@@ -12,6 +12,7 @@ check:
 	git diff --exit-code -- .leanfran lean
 	@test -z "$$(git ls-files --others --exclude-standard -- .leanfran lean)"
 	lisp="$(EMACS_LISP)" && test -d "$$lisp" && ELSMITH_EMACS_LISP="$$lisp" cargo test
+	python3 tests/refactoring.py
 
 audit:
 	lake -d audit build --wfail
@@ -26,6 +27,9 @@ check-protocol: build
 	lsp-touchstone check check-record --target both --record-file test-out/proxy-full.ndjson > test-out/proxy-full.json
 	python3 tests/protocol_report.py test-out/strict.json test-out/proxy.json test-out/proxy-full.json
 
+check-editors: build
+	python3 tests/editors.py
+
 corpus:
 	lisp="$(EMACS_LISP)" && test -d "$$lisp" && ELSMITH_EMACS_LISP="$$lisp" cargo test --test corpus -- --nocapture
 
@@ -38,3 +42,7 @@ scope-oracle:
 bench-startup:
 	cargo build --release
 	python3 tests/startup_bench.py target/release/elsmith
+
+bench-slo:
+	cargo build --release
+	python3 tests/slo_bench.py

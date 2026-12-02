@@ -728,7 +728,9 @@
         "leanfran": "leanfran",
         "nixpkgs": "nixpkgs_5",
         "touchstone": "touchstone",
-        "treefmt-nix": "treefmt-nix_4"
+        "treefmt-nix": "treefmt-nix_4",
+        "vow": "vow",
+        "vowls": "vowls"
       }
     },
     "rust-overlay": {
@@ -933,6 +935,40 @@
       "original": {
         "owner": "numtide",
         "repo": "treefmt-nix",
+        "type": "github"
+      }
+    },
+    "vow": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796130560,
+        "narHash": "sha256-tRzyCl/Jly6Bictn+QhrwwdcOZ7fQ1ofVpCDvS252JM=",
+        "owner": "conao3",
+        "repo": "vow.el",
+        "rev": "329d89a83215a9c8ec37930b48366ad8dc551ef6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "conao3",
+        "repo": "vow.el",
+        "rev": "329d89a83215a9c8ec37930b48366ad8dc551ef6",
+        "type": "github"
+      }
+    },
+    "vowls": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796174458,
+        "narHash": "sha256-8TFHeLYb9wbgnZoySmSfG/gy7t8D5nCjdJc4Hd0XmbE=",
+        "owner": "conao3",
+        "repo": "vowls.el",
+        "rev": "a1727c661ba1362c6bdcf86e2f157acf820c184e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "conao3",
+        "repo": "vowls.el",
+        "rev": "a1727c661ba1362c6bdcf86e2f157acf820c184e",
         "type": "github"
       }
     }

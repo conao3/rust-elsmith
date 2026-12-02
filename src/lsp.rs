@@ -22,6 +22,7 @@ use crate::trust::{self, Trust};
 use crate::workspace::Workspace;
 
 mod diagnostics;
+mod refactoring;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -338,6 +339,18 @@ impl<'a> Server<'a> {
                 "documentHighlightProvider": true,
                 "foldingRangeProvider": true,
                 "selectionRangeProvider": true,
+                "renameProvider": if capabilities.pointer("/textDocument/rename/prepareSupport")
+                    .and_then(Value::as_bool) == Some(true) {
+                    json!({"prepareProvider": true})
+                } else {
+                    json!(true)
+                },
+                "documentFormattingProvider": true,
+                "documentRangeFormattingProvider": true,
+                "documentOnTypeFormattingProvider": {
+                    "firstTriggerCharacter": "\n", "moreTriggerCharacter": [")", "]"]
+                },
+                "callHierarchyProvider": true,
                 "hoverProvider": true,
                 "completionProvider": {
                     "resolveProvider": true,
@@ -411,6 +424,14 @@ impl<'a> Server<'a> {
                 self.code_actions(&params)
             }
             "codeAction/resolve" => self.resolve_code_action(params),
+            "textDocument/prepareRename"
+            | "textDocument/rename"
+            | "textDocument/formatting"
+            | "textDocument/rangeFormatting"
+            | "textDocument/onTypeFormatting"
+            | "textDocument/prepareCallHierarchy"
+            | "callHierarchy/incomingCalls"
+            | "callHierarchy/outgoingCalls" => self.refactor(method, &params),
             "textDocument/documentSymbol"
             | "textDocument/documentHighlight"
             | "textDocument/foldingRange"

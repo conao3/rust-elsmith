@@ -9,6 +9,10 @@
     leanfran.inputs.nixpkgs.follows = "nixpkgs";
     touchstone.url = "github:conao3/rust-lsp-touchstone/b47561b63e0826ef1fb095f0a3bf8d619eb6d637";
     touchstone.inputs.nixpkgs.follows = "nixpkgs";
+    vow.url = "github:conao3/vow.el/329d89a83215a9c8ec37930b48366ad8dc551ef6";
+    vow.flake = false;
+    vowls.url = "github:conao3/vowls.el/a1727c661ba1362c6bdcf86e2f157acf820c184e";
+    vowls.flake = false;
   };
 
   outputs =
@@ -40,6 +44,7 @@
               emacs-nox
               gcc
               gnumake
+              neovim
               lean4
               python3
               rust-analyzer
@@ -50,6 +55,8 @@
             ];
             LEANFRAN_CLI = "${inputs.leanfran.packages.${system}.leanfran}/bin/leanfran";
             LEAN_SYSROOT = "${pkgs.lean4}";
+            ELSMITH_TEST_VOW = inputs.vow.outPath;
+            ELSMITH_TEST_VOWLS = inputs.vowls.outPath;
           };
           treefmt.programs.nixfmt.enable = true;
           treefmt.programs.rustfmt.enable = true;

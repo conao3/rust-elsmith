@@ -19,6 +19,7 @@ sha2 = "0.11"
 tempfile = "3"
 toml = "0.8"
 url = "2"
+unicode-width = "0.2"
 
 [build-dependencies]
 leanfran-build = "=0.15.0"
