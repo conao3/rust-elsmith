@@ -1,57 +1,51 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 482" role="img" aria-labelledby="title desc">
   <title id="title">Elsmith latency relative to its targets</title>
-  <desc id="desc">Horizontal bars show the share of each latency budget used. Static diagnostics and byte-compile diagnostics after a trusted save exceeded their budgets.</desc>
+  <desc id="desc">Horizontal bars show the share of each latency budget used. All 12 measurements met their targets.</desc>
   <rect width="840" height="482" rx="10" fill="#f8fafc"/>
   <g font-family="system-ui, sans-serif" fill="#172638">
     <text x="22" y="34" font-size="22" font-weight="700">Latency as a share of each target</text>
     <text x="22" y="57" font-size="14">Lower is faster. The dashed line marks the target.</text>
     <path d="M327 87V439" stroke="#d8e0e8"/>
     <text x="327" y="460" text-anchor="middle" font-size="12">0%</text>
-    <path d="M417 87V439" stroke="#d8e0e8"/>
-    <text x="417" y="460" text-anchor="middle" font-size="12">50%</text>
-    <path d="M507 87V439" stroke="#64748b" stroke-dasharray="4 3"/>
-    <text x="507" y="460" text-anchor="middle" font-size="12">100%</text>
-    <path d="M597 87V439" stroke="#d8e0e8"/>
-    <text x="597" y="460" text-anchor="middle" font-size="12">150%</text>
-    <path d="M687 87V439" stroke="#d8e0e8"/>
-    <text x="687" y="460" text-anchor="middle" font-size="12">200%</text>
-    <path d="M777 87V439" stroke="#d8e0e8"/>
-    <text x="777" y="460" text-anchor="middle" font-size="12">250%</text>
+    <path d="M527 87V439" stroke="#d8e0e8"/>
+    <text x="527" y="460" text-anchor="middle" font-size="12">50%</text>
+    <path d="M727 87V439" stroke="#64748b" stroke-dasharray="4 3"/>
+    <text x="727" y="460" text-anchor="middle" font-size="12">100%</text>
     <text x="22" y="107" font-size="14">Cached initialize</text>
-    <rect x="327" y="93" width="10.73" height="18" rx="2" fill="#185d87"/>
-    <text x="343.73" y="107" font-size="12">1.788 ms</text>
+    <rect x="327" y="93" width="22.45" height="18" rx="2" fill="#185d87"/>
+    <text x="355.45" y="107" font-size="12">1.684 ms</text>
     <text x="22" y="136" font-size="14">Cold catalog build</text>
-    <rect x="327" y="122" width="123.57" height="18" rx="2" fill="#185d87"/>
-    <text x="456.57" y="136" font-size="12">1,373 ms</text>
+    <rect x="327" y="122" width="276.60" height="18" rx="2" fill="#185d87"/>
+    <text x="609.60" y="136" font-size="12">1,383 ms</text>
     <text x="22" y="165" font-size="14">Edit to static diagnostics</text>
-    <rect x="327" y="151" width="427.68" height="18" rx="2" fill="#b23b34"/>
-    <text x="760.68" y="165" font-size="12">11.88 ms</text>
+    <rect x="327" y="151" width="390.08" height="18" rx="2" fill="#185d87"/>
+    <text x="723.08" y="165" font-size="12">4.876 ms</text>
     <text x="22" y="194" font-size="14">Completion (idle)</text>
-    <rect x="327" y="180" width="11.70" height="18" rx="2" fill="#185d87"/>
-    <text x="344.70" y="194" font-size="12">0.65 ms</text>
+    <rect x="327" y="180" width="26.44" height="18" rx="2" fill="#185d87"/>
+    <text x="359.44" y="194" font-size="12">0.661 ms</text>
     <text x="22" y="223" font-size="14">Hover (idle)</text>
-    <rect x="327" y="209" width="5.45" height="18" rx="2" fill="#185d87"/>
-    <text x="338.45" y="223" font-size="12">0.303 ms</text>
+    <rect x="327" y="209" width="12.24" height="18" rx="2" fill="#185d87"/>
+    <text x="345.24" y="223" font-size="12">0.306 ms</text>
     <text x="22" y="252" font-size="14">Definition (idle)</text>
-    <rect x="327" y="238" width="6.41" height="18" rx="2" fill="#185d87"/>
-    <text x="339.41" y="252" font-size="12">0.356 ms</text>
+    <rect x="327" y="238" width="13.64" height="18" rx="2" fill="#185d87"/>
+    <text x="346.64" y="252" font-size="12">0.341 ms</text>
     <text x="22" y="281" font-size="14">Semantic tokens (idle)</text>
-    <rect x="327" y="267" width="78.84" height="18" rx="2" fill="#185d87"/>
-    <text x="411.84" y="281" font-size="12">4.38 ms</text>
+    <rect x="327" y="267" width="172.00" height="18" rx="2" fill="#185d87"/>
+    <text x="505.00" y="281" font-size="12">4.3 ms</text>
     <text x="22" y="310" font-size="14">Completion (during compile)</text>
-    <rect x="327" y="296" width="19.81" height="18" rx="2" fill="#185d87"/>
-    <text x="352.81" y="310" font-size="12">2.751 ms</text>
+    <rect x="327" y="296" width="13.39" height="18" rx="2" fill="#185d87"/>
+    <text x="346.39" y="310" font-size="12">0.837 ms</text>
     <text x="22" y="339" font-size="14">Hover (during compile)</text>
-    <rect x="327" y="325" width="9.10" height="18" rx="2" fill="#185d87"/>
-    <text x="342.10" y="339" font-size="12">1.264 ms</text>
+    <rect x="327" y="325" width="5.49" height="18" rx="2" fill="#185d87"/>
+    <text x="338.49" y="339" font-size="12">0.343 ms</text>
     <text x="22" y="368" font-size="14">Definition (during compile)</text>
-    <rect x="327" y="354" width="10.61" height="18" rx="2" fill="#185d87"/>
-    <text x="343.61" y="368" font-size="12">1.473 ms</text>
+    <rect x="327" y="354" width="5.84" height="18" rx="2" fill="#185d87"/>
+    <text x="338.84" y="368" font-size="12">0.365 ms</text>
     <text x="22" y="397" font-size="14">Semantic tokens (during compile)</text>
-    <rect x="327" y="383" width="156.43" height="18" rx="2" fill="#185d87"/>
-    <text x="489.43" y="397" font-size="12">21.726 ms</text>
+    <rect x="327" y="383" width="76.99" height="18" rx="2" fill="#185d87"/>
+    <text x="409.99" y="397" font-size="12">4.812 ms</text>
     <text x="22" y="426" font-size="14">Trusted save to byte-compile</text>
-    <rect x="327" y="412" width="183.29" height="18" rx="2" fill="#b23b34"/>
-    <text x="516.29" y="426" font-size="12">407.305 ms</text>
+    <rect x="327" y="412" width="336.21" height="18" rx="2" fill="#185d87"/>
+    <text x="669.21" y="426" font-size="12">336.211 ms</text>
   </g>
 </svg>

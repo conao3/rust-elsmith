@@ -335,20 +335,20 @@ The Nix release build was measured over stdio on x86_64 Linux with an Intel Core
 
 | Measurement | Statistic | Time | Target | Result |
 | --- | --- | ---: | ---: | --- |
-| Cached initialize | Median | 1.788 ms | &lt; 30 ms | Met |
-| Cold catalog build | Single run | 1,373 ms | &lt; 2,000 ms | Met |
-| Edit to static diagnostics | p95 | 11.88 ms | &lt; 5 ms | Missed |
-| Completion (idle) | p95 | 0.65 ms | &lt; 10 ms | Met |
-| Hover (idle) | p95 | 0.303 ms | &lt; 10 ms | Met |
-| Definition (idle) | p95 | 0.356 ms | &lt; 10 ms | Met |
-| Semantic tokens (idle) | p95 | 4.38 ms | &lt; 10 ms | Met |
-| Completion (during compile) | p95 | 2.751 ms | &lt; 25 ms | Met |
-| Hover (during compile) | p95 | 1.264 ms | &lt; 25 ms | Met |
-| Definition (during compile) | p95 | 1.473 ms | &lt; 25 ms | Met |
-| Semantic tokens (during compile) | p95 | 21.726 ms | &lt; 25 ms | Met |
-| Trusted save to byte-compile diagnostics | p95 | 407.305 ms | &lt; 400 ms | Missed |
+| Cached initialize | Median | 1.684 ms | &lt; 30 ms | Met |
+| Cold catalog build | Single run | 1,383 ms | &lt; 2,000 ms | Met |
+| Edit to static diagnostics | p95 | 4.876 ms | &lt; 5 ms | Met |
+| Completion (idle) | p95 | 0.661 ms | &lt; 10 ms | Met |
+| Hover (idle) | p95 | 0.306 ms | &lt; 10 ms | Met |
+| Definition (idle) | p95 | 0.341 ms | &lt; 10 ms | Met |
+| Semantic tokens (idle) | p95 | 4.3 ms | &lt; 10 ms | Met |
+| Completion (during compile) | p95 | 0.837 ms | &lt; 25 ms | Met |
+| Hover (during compile) | p95 | 0.343 ms | &lt; 25 ms | Met |
+| Definition (during compile) | p95 | 0.365 ms | &lt; 25 ms | Met |
+| Semantic tokens (during compile) | p95 | 4.812 ms | &lt; 25 ms | Met |
+| Trusted save to byte-compile diagnostics | p95 | 336.211 ms | &lt; 400 ms | Met |
 
-![Latency relative to each target. Static diagnostics and trusted-save diagnostics exceeded their targets.](docs/assets/slo.svg)
+![Latency relative to each target. All 12 measurements met their targets.](docs/assets/slo.svg)
 
 To repeat the benchmark with the built package, use `nix develop --command python3 tests/slo_bench.py --binary result/bin/elsmith`. The raw samples and targets are written to `test-out/slo.json`.
 
