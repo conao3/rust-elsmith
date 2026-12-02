@@ -291,9 +291,12 @@ fn original_offset(text: &str, crlf: bool, read: usize) -> usize {
 
 pub fn lexical_cookie(text: &str) -> Header {
     let crlf = crlf_only(text);
-    let mut limit = text
-        .get(..PREFIX.min(text.len()))
-        .and_then(|head| head.rfind('\n'))
+    let mut cut = PREFIX.min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut limit = text[..cut]
+        .rfind('\n')
         .map_or(text.len(), |newline| newline + 1);
     loop {
         let prefix = &text[..limit];
@@ -368,5 +371,13 @@ mod tests {
         assert_eq!(header.extent, unterminated.len());
         let open = format!(";{}", " ".repeat(10000));
         assert_eq!(lexical_cookie(&open).extent, open.len() + 1);
+        let straddle = format!(
+            ";; -*- lexical-binding: nil -*-\n{}",
+            "日本語\n".repeat(PREFIX / 10 + 50)
+        );
+        assert!(!straddle.is_char_boundary(PREFIX));
+        let header = lexical_cookie(&straddle);
+        assert_eq!(header.cookie, Cookie::Dynamic);
+        assert_eq!(header.extent, ";; -*- lexical-binding: nil -*-\n".len());
     }
 }

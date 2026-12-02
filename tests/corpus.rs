@@ -136,6 +136,21 @@ fn recovery(text: &str, random: &mut Random) {
 }
 
 #[test]
+fn fixtures_reparse_incrementally_like_a_full_parse() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut paths = Vec::new();
+    files(&fixtures, &mut paths);
+    assert!(paths.len() >= 30);
+    let mut random = Random(0xf17e);
+    for path in paths {
+        let text = fs::read_to_string(&path).unwrap();
+        edit_rounds(&text, &mut random, 40);
+        recovery(&text, &mut random);
+        recovery(&text, &mut random);
+    }
+}
+
+#[test]
 fn emacs_lisp_corpus() {
     let Ok(lisp) = std::env::var("ELSMITH_EMACS_LISP") else {
         eprintln!("ELSMITH_EMACS_LISP is unset; `make check` sets it from the devShell Emacs");
