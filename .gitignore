@@ -1,0 +1,7 @@
+/target/
+/result
+/result-*
+/audit/.lake/
+/test-out/
+/.claude-dev/
+/tests/__pycache__/
