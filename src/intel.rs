@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,11 @@ pub struct Info {
     pub feature: Option<String>,
     pub source: &'static str,
     pub kind: Option<Kind>,
+}
+
+pub(crate) struct DiagnosticSymbol<'a> {
+    pub feature: Option<&'a str>,
+    pub usage: Option<Cow<'a, str>>,
 }
 
 struct Target {
@@ -346,6 +352,36 @@ fn kind_from_definition(definition: &Definition) -> Kind {
     }
 }
 
+fn provided_feature(view: View<'_>) -> Option<&str> {
+    view.analysis
+        .definitions
+        .iter()
+        .find(|definition| definition.space == Space::Feature)
+        .map(|definition| definition.name.as_str())
+}
+
+fn symbol_definition<'a, I: IntoIterator<Item = View<'a>>>(
+    here: Option<View<'a>>,
+    name: &str,
+    space: Space,
+    views: impl FnOnce() -> I,
+) -> Option<(View<'a>, &'a Definition, bool)> {
+    let find = |view: View<'a>| {
+        view.analysis.definitions.iter().find(|definition| {
+            definition.name == name && definition.space == space && !definition.declaration
+        })
+    };
+    if let Some(view) = here
+        && let Some(definition) = find(view)
+    {
+        return Some((view, definition, true));
+    }
+    views()
+        .into_iter()
+        .filter(|view| here.is_none_or(|here| here.uri != view.uri))
+        .find_map(|view| find(view).map(|definition| (view, definition, false)))
+}
+
 fn markup(markdown: bool, value: String) -> Value {
     json!({"kind": if markdown { "markdown" } else { "plaintext" }, "value": value})
 }
@@ -453,21 +489,13 @@ impl<'a> World<'a> {
         } else {
             format!("defined in `{}` (line {line})", file_label(view.uri))
         };
-        let feature = (!here)
-            .then(|| {
-                view.analysis
-                    .definitions
-                    .iter()
-                    .find(|definition| definition.space == Space::Feature)
-                    .map(|definition| definition.name.clone())
-            })
-            .flatten();
+        let feature = (!here).then(|| provided_feature(view)).flatten();
         Info {
             usage,
             role: role_text(&definition.kind, definition.space),
             origin: Some(origin),
             doc,
-            feature,
+            feature: feature.map(str::to_owned),
             source: if here { "document" } else { "workspace" },
             kind: (definition.space == Space::Function).then(|| kind_from_definition(definition)),
         }
@@ -574,23 +602,51 @@ impl<'a> World<'a> {
     }
 
     pub fn info(&self, here: Option<View>, name: &str, space: Space) -> Option<Info> {
-        let matches = |definition: &&Definition| {
-            definition.name == name && definition.space == space && !definition.declaration
-        };
-        if let Some(view) = here
-            && let Some(definition) = view.analysis.definitions.iter().find(matches)
+        symbol_definition(here, name, space, || self.views())
+            .map(|(view, definition, local)| self.definition_info(view, definition, local))
+            .or_else(|| self.catalog_info(name, space))
+    }
+
+    pub(crate) fn diagnostic_symbol(
+        &self,
+        here: View<'a>,
+        name: &str,
+        space: Space,
+        views: &[View<'a>],
+    ) -> Option<DiagnosticSymbol<'a>> {
+        if let Some((view, definition, local)) =
+            symbol_definition(Some(here), name, space, || views.iter().copied())
         {
-            return Some(self.definition_info(view, definition, true));
+            let usage = (space == Space::Function
+                && kind_from_definition(definition) == Kind::Function)
+                .then(|| definition_details(view, definition).0)
+                .flatten()
+                .map(Cow::Owned);
+            return Some(DiagnosticSymbol {
+                feature: (!local).then(|| provided_feature(view)).flatten(),
+                usage,
+            });
         }
-        for view in self.views() {
-            if here.is_some_and(|here| here.uri == view.uri) {
-                continue;
+        let catalog = self.catalog?;
+        match space {
+            Space::Function => {
+                let function = catalog.function(name)?;
+                let usage = if matches!(catalog.kind(name), Some(Kind::Function | Kind::Subr)) {
+                    function.usage.as_deref().map(Cow::Borrowed)
+                } else {
+                    None
+                };
+                Some(DiagnosticSymbol {
+                    feature: None,
+                    usage,
+                })
             }
-            if let Some(definition) = view.analysis.definitions.iter().find(matches) {
-                return Some(self.definition_info(view, definition, false));
-            }
+            Space::Value => catalog.variable(name).map(|_| DiagnosticSymbol {
+                feature: None,
+                usage: None,
+            }),
+            _ => None,
         }
-        self.catalog_info(name, space)
     }
 
     fn render(&self, info: &Info, name: &str, markdown: bool) -> String {
@@ -1439,6 +1495,7 @@ impl<'a> World<'a> {
         name: &str,
         space: Space,
         feature: &str,
+        views: &[View<'_>],
     ) -> bool {
         if feature.is_empty()
             || !feature
@@ -1447,7 +1504,6 @@ impl<'a> World<'a> {
         {
             return false;
         }
-        let views = self.views();
         let mut definitions = views.iter().filter(|view| {
             view.analysis.definitions.iter().any(|definition| {
                 definition.name == name && definition.space == space && !definition.declaration

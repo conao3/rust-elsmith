@@ -384,10 +384,9 @@ fn deserialize_range<'de, D: serde::Deserializer<'de>>(
     Range::deserialize(deserializer).map(Some)
 }
 
-fn scalar_index(text: &str, encoding: Encoding, position: Position) -> Option<usize> {
-    let (start, end) = line_ranges(text).nth(position.line as usize)?;
-    match resolve(encoding, &text[start..end], position.character) {
-        Resolution::Exact(n) | Resolution::Clamped(n) => Some(text[..start].chars().count() + n),
+fn scalar_column(line: &str, encoding: Encoding, character: u32) -> Option<usize> {
+    match resolve(encoding, line, character) {
+        Resolution::Exact(n) | Resolution::Clamped(n) => Some(n),
         Resolution::SplitsChar(_) => None,
     }
 }
@@ -440,20 +439,36 @@ pub fn apply_content_change(
         };
         return Some((insert, edit));
     };
-    let start = scalar_index(text, encoding, range.start)?;
-    let end = scalar_index(text, encoding, range.end)?;
-    if start > end
-        || (range.start.line, range.start.character) > (range.end.line, range.end.character)
-    {
+    if (range.start.line, range.start.character) > (range.end.line, range.end.character) {
         return None;
     }
-    let start_byte = byte_index(text, start);
+    let mut lines = line_ranges(text);
+    let (first, first_end) = lines.nth(range.start.line as usize)?;
+    let (last, last_end) = match range.end.line - range.start.line {
+        0 => (first, first_end),
+        distance => lines.nth(distance as usize - 1)?,
+    };
+    let first_line = &text[first..first_end];
+    let last_line = &text[last..last_end];
+    let start = scalar_column(first_line, encoding, range.start.character)?;
+    let end_column = scalar_column(last_line, encoding, range.end.character)?;
+    let end = text[first..last].chars().count() + end_column;
+    let start_byte = first + byte_index(first_line, start);
     let edit = Edit {
         start: start_byte,
-        old_end: byte_index(text, end),
+        old_end: last + byte_index(last_line, end_column),
         new_end: start_byte + insert.len(),
     };
-    let replaced = proved::replace_range(text, (start as u64).into(), (end as u64).into(), &insert);
+    let window = proved::replace_range(
+        &text[first..last_end],
+        (start as u64).into(),
+        (end as u64).into(),
+        &insert,
+    );
+    let mut replaced = String::with_capacity(first + window.len() + text.len() - last_end);
+    replaced.push_str(&text[..first]);
+    replaced.push_str(&window);
+    replaced.push_str(&text[last_end..]);
     Some((replaced, edit))
 }
 
@@ -525,6 +540,29 @@ mod changes_tests {
                 apply_content_changes(original.to_owned(), encoding, batch),
                 Some(oracle)
             );
+        }
+    }
+
+    #[test]
+    fn multiline_edit_matches_the_whole_text_lean_replacement() {
+        let text = "before😀\r\n日本😀\r\nold!\r\nafter😀";
+        for (encoding, character) in [
+            (Encoding::Utf8, 6),
+            (Encoding::Utf16, 2),
+            (Encoding::Utf32, 2),
+        ] {
+            let mut change = incremental(1, character, character, "new");
+            change.range.as_mut().unwrap().end = Position {
+                line: 2,
+                character: 3,
+            };
+            let (replaced, edit) = apply_content_change(text, encoding, change).unwrap();
+            assert_eq!(
+                replaced,
+                proved::replace_range(text, 11u64.into(), 17u64.into(), "new")
+            );
+            assert_eq!(&text[edit.start..edit.old_end], "😀\r\nold");
+            assert_eq!(&replaced[edit.start..edit.new_end], "new");
         }
     }
 

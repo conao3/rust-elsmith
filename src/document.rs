@@ -152,10 +152,22 @@ impl Documents {
     }
 
     pub(crate) fn change(&mut self, params: Value, encoding: Encoding) -> Option<()> {
-        let Change { document, changes } = serde_json::from_value(params).ok()?;
+        let Change {
+            document,
+            mut changes,
+        } = serde_json::from_value(params).ok()?;
         let current = self.0.get_mut(&document.uri)?;
         if document.version <= current.version {
             return None;
+        }
+        if changes.len() == 1 {
+            let (text, edit) = apply_content_change(&current.text, encoding, changes.pop()?)?;
+            let invalidation = current.apply(text, edit);
+            current.version = document.version;
+            current.analysis.take();
+            current.invalidations.clear();
+            current.invalidations.push(invalidation);
+            return Some(());
         }
         let mut next = Document {
             version: document.version,
@@ -214,6 +226,12 @@ mod tests {
         docs.open(open.clone()).unwrap();
         let bad = json!({"textDocument": {"uri": id, "version": 9}, "contentChanges": [
             {"text": "b😀\r\n"},
+            {"text": "X", "range": {"start": {"line": 0, "character": 2}, "end": {"line": 0, "character": 3}}}
+        ]});
+        assert!(docs.change(bad, Encoding::Utf16).is_none());
+        assert_eq!(docs.0[id].text, "a😀\r\n");
+        assert_eq!(docs.0[id].version, 8);
+        let bad = json!({"textDocument": {"uri": id, "version": 9}, "contentChanges": [
             {"text": "X", "range": {"start": {"line": 0, "character": 2}, "end": {"line": 0, "character": 3}}}
         ]});
         assert!(docs.change(bad, Encoding::Utf16).is_none());

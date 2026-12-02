@@ -2,8 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use crate::analysis::{Role, Space, can_rename_local, forms};
-use crate::catalog::Kind as FunctionKind;
+use crate::analysis::{Role, Space, can_rename_local_at, forms};
 use crate::elisp_header::{Cookie, lexical_cookie};
 use crate::intel::{View, World};
 use crate::navigation::Lines;
@@ -148,10 +147,11 @@ fn header_edit(text: &str, lines: &Lines<'_>, value: &str) -> Value {
     })
 }
 
-pub(crate) fn collect(world: &World<'_>, view: View<'_>) -> (Vec<Diagnostic>, Option<Action>) {
+pub(crate) fn collect<'a>(world: &World<'a>, view: View<'a>) -> (Vec<Diagnostic>, Option<Action>) {
     let lines = Lines::new(view.text, world.encoding);
     let mut out = Vec::new();
     syntax(&view.tree.root, 0, &lines, &mut out);
+    let syntax_valid = out.is_empty();
     let (no_header, footer) = footer_cookie(view, &lines);
     let header = (no_header && footer.is_none()).then(|| Action {
         title: "Add a lexical-binding header".into(),
@@ -167,7 +167,7 @@ pub(crate) fn collect(world: &World<'_>, view: View<'_>) -> (Vec<Diagnostic>, Op
         .filter_map(|site| site.binder)
         .collect();
     let uncertain = view.analysis.occurrences.iter().any(|site| !site.certain);
-    if !uncertain && !view.tree.root.error && view.tree.errors() == 0 {
+    if !uncertain && syntax_valid {
         for binder in &view.analysis.binders {
             if binder.space != Space::Value
                 || binder.dynamic
@@ -193,7 +193,18 @@ pub(crate) fn collect(world: &World<'_>, view: View<'_>) -> (Vec<Diagnostic>, Op
                     .catalog
                     .and_then(|catalog| catalog.variable(&replacement))
                     .is_some_and(|variable| variable.special)
-                && can_rename_local(view.text, view.tree, binder.start, &replacement)
+                && view
+                    .analysis
+                    .occurrence_at(binder.start)
+                    .is_some_and(|target| {
+                        can_rename_local_at(
+                            view.text,
+                            view.tree,
+                            view.analysis,
+                            target,
+                            &replacement,
+                        )
+                    })
             {
                 item.action = Some(Action {
                     title: format!("Rename `{}` to `{replacement}`", binder.name),
@@ -214,6 +225,7 @@ pub(crate) fn collect(world: &World<'_>, view: View<'_>) -> (Vec<Diagnostic>, Op
         .iter()
         .filter_map(|import| import.feature.as_deref())
         .collect();
+    let views = world.views();
     let mut symbols = HashMap::new();
     for occurrence in &view.analysis.occurrences {
         if !occurrence.certain
@@ -227,17 +239,26 @@ pub(crate) fn collect(world: &World<'_>, view: View<'_>) -> (Vec<Diagnostic>, Op
         }
         let name = occurrence.name.as_str();
         let space = occurrence.space;
-        let info = symbols
-            .entry((name, space))
-            .or_insert_with(|| world.info(Some(view), name, space));
+        let (info, require) = symbols.entry((name, space)).or_insert_with(|| {
+            let info = world.diagnostic_symbol(view, name, space, &views);
+            let require = info
+                .as_ref()
+                .and_then(|info| info.feature)
+                .filter(|feature| {
+                    syntax_valid
+                        && !imports.contains(feature)
+                        && world.unique_feature(view, name, space, feature, &views)
+                })
+                .and_then(|feature| {
+                    world
+                        .require_edit(view, feature)
+                        .map(|edit| (feature, edit))
+                });
+            (info, require)
+        });
         let range = (occurrence.start, occurrence.end);
-        if let Some(info) = info {
-            if let Some(feature) = &info.feature
-                && !imports.contains(feature.as_str())
-                && world.unique_feature(view, name, space, feature)
-                && view.tree.errors() == 0
-                && let Some(edit) = world.require_edit(view, feature)
-            {
+        if info.is_some() {
+            if let Some((feature, edit)) = require {
                 let mut item = warning(
                     &lines,
                     range,
@@ -289,10 +310,8 @@ pub(crate) fn collect(world: &World<'_>, view: View<'_>) -> (Vec<Diagnostic>, Op
         let Some(bounds) = arities.entry(site.name.as_str()).or_insert_with(|| {
             let info = symbols
                 .get(&(site.name.as_str(), Space::Function))?
+                .0
                 .as_ref()?;
-            if !matches!(info.kind, Some(FunctionKind::Function | FunctionKind::Subr)) {
-                return None;
-            }
             arity(info.usage.as_deref()?)
         }) else {
             continue;
