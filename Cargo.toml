@@ -1,6 +1,6 @@
 [package]
 name = "elsmith"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "An Emacs Lisp language server with Lean-verified protocol and editing rules"
 license = "Apache-2.0"
