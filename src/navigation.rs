@@ -40,6 +40,21 @@ impl<'a> Lines<'a> {
             .saturating_sub(1)
     }
 
+    pub fn point(&self, offset: usize) -> (usize, u64) {
+        let line = self.line(offset);
+        let (start, end) = self.ranges[line];
+        let column = offset.clamp(start, end);
+        let chars = self.text[start..column].chars().count();
+        (
+            line,
+            position::offset(self.encoding, &self.text[start..end], chars),
+        )
+    }
+
+    pub fn line_start(&self, line: usize) -> Option<usize> {
+        self.ranges.get(line).map(|(start, _)| *start)
+    }
+
     pub fn position(&self, offset: usize) -> Value {
         let line = self.line(offset);
         let (start, end) = self.ranges[line];
@@ -196,7 +211,7 @@ impl Item {
     }
 }
 
-fn symbol_kind(definition: &Definition) -> u32 {
+pub fn symbol_kind(definition: &Definition) -> u32 {
     let generated = matches!(definition.origin, crate::analysis::Origin::Generated(_));
     match (definition.kind.as_str(), definition.space) {
         ("cl-defstruct", Space::Type) => 23,

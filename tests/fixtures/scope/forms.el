@@ -1,0 +1,21 @@
+;;; forms.el --- More forms -*- lexical-binding: t -*-
+(require 'cl-lib)
+(defmacro forms-twice (form)
+  "Evaluate FORM twice."
+  (list 'progn form form))
+(defconst forms-limit 10 "Limit.")
+(defcustom forms-option nil "Option." :type 'boolean :group 'forms)
+(cl-defun forms-keys (a &key (test #'eq) key)
+  (list a test key))
+(defun forms-closure (n)
+  (let ((step (lambda (k) (+ k n))))
+    (funcall step forms-limit)))
+(defun forms-guard (value)
+  (unless (numberp value)
+    (signal 'wrong-type-argument (list 'numberp value)))
+  (if-let* ((half (/ value 2))
+            (positive (> half 0)))
+      half
+    (forms-twice (setq value (- value)))))
+(defun forms-strings (s)
+  (concat "😀" s (format "%d" (length s))))

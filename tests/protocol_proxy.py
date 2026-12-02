@@ -122,7 +122,167 @@ def navigate(proc, uri):
     send(proc, event("textDocument/didClose", {"textDocument": doc}))
 
 
-def main():
+FULL_CAPABILITIES = {
+    "general": {"positionEncodings": ["utf-8", "utf-16"]},
+    "textDocument": {
+        "hover": {"contentFormat": ["markdown", "plaintext"]},
+        "completion": {
+            "completionItem": {
+                "documentationFormat": ["markdown", "plaintext"],
+                "resolveSupport": {
+                    "properties": ["documentation", "detail", "additionalTextEdits"]
+                },
+            },
+            "completionList": {"itemDefaults": ["editRange"]},
+        },
+        "signatureHelp": {
+            "signatureInformation": {
+                "documentationFormat": ["markdown", "plaintext"],
+                "parameterInformation": {"labelOffsetSupport": True},
+                "activeParameterSupport": True,
+            }
+        },
+        "semanticTokens": {
+            "requests": {"range": True, "full": {"delta": True}},
+            "tokenTypes": ["function", "macro", "keyword", "variable", "parameter"],
+            "tokenModifiers": ["declaration", "definition"],
+            "formats": ["relative"],
+        },
+        "inlayHint": {"resolveSupport": {"properties": ["tooltip"]}},
+    },
+}
+
+
+def column(text, prefix, encoding):
+    head = text[:prefix]
+    if encoding == "utf-8":
+        return len(head.encode())
+    if encoding == "utf-16":
+        return len(head.encode("utf-16-le")) // 2
+    return len(head)
+
+
+def intelligence(proc, encoding, full):
+    intel = Path("tests/fixtures/intel.el").resolve()
+    text = intel.read_text()
+    uri = intel.as_uri()
+    doc = {"uri": uri}
+    line6 = text.split("\n")[6]
+    col = lambda prefix: column(line6, prefix, encoding)
+    send(
+        proc,
+        event(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "emacs-lisp",
+                    "version": 1,
+                    "text": text,
+                }
+            },
+        ),
+    )
+    next_id = iter(range(100, 200))
+
+    def call(method, params):
+        request_id = next(next_id)
+        send(proc, event(method, params, request_id))
+        reply = receive(proc)
+        assert reply["id"] == request_id and "result" in reply, reply
+        return reply["result"]
+
+    completion = call(
+        "textDocument/completion",
+        {"textDocument": doc, "position": at(6, col(len("  (navigation-g")))},
+    )
+    labels = [item["label"] for item in completion["items"]]
+    assert "navigation-greet" in labels, labels
+    item = next(i for i in completion["items"] if i["label"] == "navigation-greet")
+    edit_range = span(6, col(3), col(len("  (navigation-g")))
+    if full:
+        assert completion["itemDefaults"]["editRange"] == edit_range, completion
+    else:
+        assert item["textEdit"]["range"] == edit_range, item
+    resolved = call("completionItem/resolve", item)
+    assert resolved["detail"] == "(navigation-greet NAME 😀)", resolved
+    if full:
+        assert resolved["additionalTextEdits"] == [
+            {"range": span(4, 0, 0), "newText": "(require 'navigation)\n\n"}
+        ], resolved
+        assert resolved["documentation"]["kind"] == "markdown", resolved
+    else:
+        assert "additionalTextEdits" not in resolved, resolved
+    hover = call("textDocument/hover", {"textDocument": doc, "position": at(6, col(5))})
+    assert hover["contents"]["kind"] == ("markdown" if full else "plaintext"), hover
+    assert "(navigation-greet NAME 😀)" in hover["contents"]["value"], hover
+    assert hover["range"] == span(6, col(3), col(19)), hover
+    definition = call(
+        "textDocument/definition", {"textDocument": doc, "position": at(6, col(5))}
+    )
+    assert definition[0]["uri"].endswith("tests/fixtures/navigation.el"), definition
+    signature = call(
+        "textDocument/signatureHelp",
+        {"textDocument": doc, "position": at(6, col(line6.index("(length")))},
+    )
+    assert signature["activeParameter"] == 1, signature
+    information = signature["signatures"][0]
+    assert information["label"] == "(navigation-greet NAME 😀)", signature
+    if full:
+        label = information["label"]
+        start = label.index("😀")
+        assert information["parameters"][1]["label"] == [
+            column(label, start, encoding),
+            column(label, start + 1, encoding),
+        ], signature
+    else:
+        assert information["parameters"][1]["label"] == "😀", signature
+    hints = call(
+        "textDocument/inlayHint",
+        {"textDocument": doc, "range": {"start": at(0, 0), "end": at(11, 0)}},
+    )
+    greet = [
+        (hint["label"], hint["position"])
+        for hint in hints
+        if hint["data"]["function"] == "navigation-greet"
+    ]
+    assert greet == [
+        ("name:", at(6, col(line6.index('"')))),
+        ("😀:", at(6, col(line6.index("(length")))),
+    ], hints
+    resolved_hint = call("inlayHint/resolve", hints[0])
+    if full:
+        assert "(navigation-greet NAME 😀)" in resolved_hint["tooltip"], resolved_hint
+    else:
+        assert "tooltip" not in resolved_hint, resolved_hint
+    tokens = call("textDocument/semanticTokens/full", {"textDocument": doc})
+    assert tokens["data"] and len(tokens["data"]) % 5 == 0, tokens
+    send(
+        proc,
+        event(
+            "textDocument/didChange",
+            {
+                "textDocument": {"uri": uri, "version": 2},
+                "contentChanges": [edit(7, 3, 7, 9, "mapc")],
+            },
+        ),
+    )
+    delta = call(
+        "textDocument/semanticTokens/full/delta",
+        {"textDocument": doc, "previousResultId": tokens["resultId"]},
+    )
+    assert "edits" in delta and delta["resultId"] != tokens["resultId"], delta
+    ranged = call(
+        "textDocument/semanticTokens/range",
+        {"textDocument": doc, "range": span(6, 0, col(len(line6)))},
+    )
+    assert ranged["data"] and len(ranged["data"]) < len(tokens["data"]), ranged
+    symbols = call("workspace/symbol", {"query": "navigation-gr"})
+    assert any(symbol["name"] == "navigation-greet" for symbol in symbols), symbols
+    send(proc, event("textDocument/didClose", {"textDocument": doc}))
+
+
+def session(record, capabilities, encoding, full):
     with tempfile.TemporaryDirectory() as directory:
         log = Path(directory, "server.log")
         cmd = [
@@ -130,7 +290,7 @@ def main():
             "proxy",
             "run-proxy",
             "--record-file",
-            "test-out/proxy.ndjson",
+            record,
             "--server-command-args",
             "target/debug/elsmith",
             "server",
@@ -138,7 +298,11 @@ def main():
             "--log-file",
             str(log),
         ]
-        env = dict(os.environ, ELSMITH_CONFIG_DIR=directory)
+        env = dict(
+            os.environ,
+            ELSMITH_CONFIG_DIR=directory,
+            XDG_CACHE_HOME=str(Path("test-out/cache").resolve()),
+        )
         with subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env
         ) as proc:
@@ -153,7 +317,7 @@ def main():
                         {
                             "processId": None,
                             "rootUri": root,
-                            "capabilities": {},
+                            "capabilities": capabilities,
                             "initializationOptions": {"trustWorkspace": True},
                         },
                         1,
@@ -162,9 +326,10 @@ def main():
                 reply = receive(proc)
                 assert (
                     reply["id"] == 1
-                    and reply["result"]["capabilities"]["positionEncoding"] == "utf-16"
+                    and reply["result"]["capabilities"]["positionEncoding"] == encoding
                 ), reply
                 send(proc, event("initialized", {}))
+                wide = {5: 9, 7: 13, 9: 17}.get if encoding == "utf-8" else int
                 send(
                     proc,
                     event(
@@ -187,8 +352,8 @@ def main():
                             "textDocument": {"uri": uri, "version": 2},
                             "contentChanges": [
                                 {"text": ';; 日本😀\r\n(message "old")\r\n'},
-                                edit(0, 5, 0, 7, "😀😀"),
-                                edit(0, 9, 1, 0, "\r\n;; extra\r\n"),
+                                edit(0, wide(5), 0, wide(7), "😀😀"),
+                                edit(0, wide(9), 1, 0, "\r\n;; extra\r\n"),
                                 edit(2, 10, 2, 13, "new"),
                                 edit(3, 0, 3, 0, ";; tail\r\n"),
                             ],
@@ -213,7 +378,9 @@ def main():
                 send(
                     proc, event("textDocument/didClose", {"textDocument": {"uri": uri}})
                 )
-                navigate(proc, uri)
+                if encoding == "utf-16":
+                    navigate(proc, uri)
+                intelligence(proc, encoding, full)
                 send(proc, event("shutdown", request_id=2))
                 assert receive(proc) == {"jsonrpc": "2.0", "id": 2, "result": None}
                 send(proc, event("exit"))
@@ -222,7 +389,14 @@ def main():
                 if proc.poll() is None:
                     proc.kill()
         lines = log.read_text().splitlines()
-        assert lines == ["Trust epoch 0, 0/1 file workspace roots trusted"] * 2, lines
+        trust = [line for line in lines if line.startswith("Trust epoch")]
+        assert trust == ["Trust epoch 0, 0/1 file workspace roots trusted"] * 2, lines
+        assert any(line.startswith("Indexed ") for line in lines), lines
+
+
+def main():
+    session("test-out/proxy.ndjson", {}, "utf-16", False)
+    session("test-out/proxy-full.ndjson", FULL_CAPABILITIES, "utf-8", True)
 
 
 if __name__ == "__main__":

@@ -1,10 +1,12 @@
 # Development
 
-Elsmith is an Emacs Lisp language server. The M1 executable synchronizes text over stdio, parses it into a lossless syntax tree, resolves Lisp-2 symbol identities and answers same-file navigation requests. It also reads the `lexical-binding` cookie and manages the user trust list.
+Elsmith is an Emacs Lisp language server. The M2 executable synchronizes text over stdio, parses it into a lossless syntax tree, resolves Lisp-2 symbol identities and indexes the workspace. It answers navigation, completion, hover, signature help, semantic token, inlay hint and workspace symbol requests. It reads an Emacs catalog extracted by an isolated `emacs -Q --batch`, reads the `lexical-binding` cookie and manages the user trust list.
 
 - Use English for code, tests, commit messages and documentation.
 - Keep pure protocol and editing rules in Lean and call the generated Rust functions from the server.
-- Keep JSON, stdio framing, document storage, the syntax tree, the macro recognizer, the atomic response claim and filesystem operations in Rust.
+- Keep JSON, stdio framing, document storage, the syntax tree, the macro recognizer, the atomic response claim, the workspace index, the catalog and filesystem operations in Rust.
+- Read project files (`elsmith.toml`, `Keg`, `Eask`, `Cask`, `.dir-locals.el`) as data with the Rust parser. Never evaluate them, and never let them choose the Emacs binary.
+- Run the catalog extractor only with an absolute Emacs path from `--emacs`, the user `config.toml` or `PATH`, in an empty temporary directory with a cleared environment.
 - Keep the parser faithful to `read0` in Emacs 31.1 `src/lread.c`. `make corpus` must report zero error nodes and zero form-count mismatches against Emacs `read`.
 - Stage `lean/` and `.leanfran/cache/` with any source change to a `lean!` block.
 - Add a useful theorem and a leanassay test in the same change as a new Rust-called generated function.
@@ -22,11 +24,15 @@ Elsmith is an Emacs Lisp language server. The M1 executable synchronizes text ov
 
 `src/scope_rule.rs` proves that value and function bindings never shadow each other, that the innermost binding of the same namespace wins, and that function bindings are lexical. A value binding is dynamic in a file without lexical binding and under a global or enclosing `defvar` declaration. A declaration made after the binding does not change it. `can_local_rename_iff` states that a rename is accepted exactly when no site resolves to a dynamic binding and every site keeps its resolution. The analysis in `src/analysis.rs` resolves every value and function occurrence through `resolve_symbol`, and `can_rename_local` collects the sites for `can_local_rename`.
 
+`src/signature.rs` proves how a call argument maps to a parameter. An argument before the end of the positional parameters selects its own slot, `&rest` absorbs every later argument, and arguments beyond a fixed arity select nothing. After the positional slots, `&key` arguments alternate between keyword and value, and the keyword before a value selects the parameter with that name. `parse_usage` reads the argument list from an Emacs usage string or a source arglist, and `active_parameter` calls the generated `activeParameter`.
+
+`src/semantic.rs` classifies each symbol with the role names of Emacs 31.1 `elisp-scope`. `tests/fixtures/scope/expected.json` holds the roles, positions and binder positions that `make scope-oracle` collects from Emacs. The test requires the same role and binder at every position Emacs reports. `extras.txt` pins the positions that only Elsmith reports, such as the body of `dolist` and the metadata of `defcustom`.
+
 The position and replacement proofs adapt the structural models from [lsp-touchstone](https://github.com/conao3/rust-lsp-touchstone), distributed under Apache-2.0.
 
 ## Mutation audit
 
-`audit/Audit/` runs `#assay` for every generated function called by Rust and for the helpers of the cookie scanner and the rename check. The audit uses Lean 4.35.0 and the locked leanassay revision. `lake -d audit build --wfail` treats audit warnings as failures. Equivalent mutants are based on the inputs tested.
+`audit/Audit/` runs `#assay` for every generated function called by Rust and for the helpers of the cookie scanner, the rename check and the active parameter. The audit uses Lean 4.35.0 and the locked leanassay revision. `lake -d audit build --wfail` treats audit warnings as failures. Equivalent mutants are based on the inputs tested.
 
 | Function | Mutants | Killed | Holes | Equivalent | Untyped |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -48,16 +54,22 @@ The position and replacement proofs adapt the structural models from [lsp-touchs
 | `declaredSpecial` | 11 | 8 | 0 | 0 | 3 |
 | `renameSite` | 3 | 3 | 0 | 0 | 0 |
 | `keepsResolution` | 7 | 7 | 0 | 0 | 0 |
+| `activeParameter` | 3 | 3 | 0 | 0 | 0 |
+| `activeFrom` | 23 | 12 | 0 | 0 | 11 |
+| `keyIndex` | 16 | 13 | 0 | 0 | 3 |
+| `governingKey` | 9 | 4 | 0 | 0 | 5 |
 
 Every function has zero untested and zero timed-out mutants. Untyped mutants are reported by leanassay as stillborn.
 
 ## Verification
 
 - `nix fmt -- --ci` checks formatting.
-- `nix develop --command make check` runs format, lint, Lean proofs, generated-file checks and Rust tests. The tests include the Emacs 31.1 `lisp/` corpus, so run them in the devShell.
+- `nix develop --command make check` runs format, lint, Lean proofs, generated-file checks and Rust tests. The tests include the Emacs 31.1 `lisp/` corpus and a catalog built from the devShell Emacs, so run them in the devShell. A fake Emacs install covers the `.el.gz`, C source present, C source absent and no-Emacs cases without a real Emacs.
 - `nix develop --command make corpus` prints the corpus statistics: lossless files, error nodes, form-count mismatches against Emacs `read`, incremental edits and analysis counts.
 - `nix develop --command make lexical-oracle` regenerates the expected cookies of `tests/fixtures/lexical/` with Emacs.
+- `nix develop --command make scope-oracle` regenerates the `elisp-scope` roles of `tests/fixtures/scope/` with Emacs.
+- `nix develop --command make bench-startup` measures the startup with and without the catalog cache and writes `test-out/startup.json`.
 - `nix develop --command make audit` checks proof coverage against mutations.
-- `nix develop --command make check-protocol` scores the strict-client and proxy sessions.
+- `nix develop --command make check-protocol` scores the strict-client session and two proxy sessions, one with no client capabilities and one with UTF-8, Markdown and resolve support.
 - `nix build` builds the packaged CLI. `./result/bin/elsmith --version` checks the result.
 - `gh actions-lock --verify` checks workflow action pins.

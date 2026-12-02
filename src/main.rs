@@ -7,6 +7,8 @@ use std::process::ExitCode;
 
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
+use elsmith::catalog::{self, Catalog};
+use elsmith::project::UserConfig;
 use elsmith::{elisp_header, lsp, trust};
 use serde_json::{Value, json};
 
@@ -40,7 +42,24 @@ enum Command {
     #[command(subcommand)]
     Check(Check),
     #[command(subcommand)]
+    Catalog(CatalogCommand),
+    #[command(subcommand)]
     Trust(Trust),
+}
+
+#[derive(Subcommand)]
+#[command(disable_help_subcommand = true)]
+enum CatalogCommand {
+    BuildCatalog {
+        #[arg(long, value_name = "PATH")]
+        emacs: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+    },
+    ShowCatalog {
+        #[arg(long, value_name = "PATH")]
+        emacs: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -88,6 +107,66 @@ fn check_file(path: &Path) -> io::Result<Value> {
         "Bytes": text.len(),
         "Diagnostics": [],
     }))
+}
+
+fn summary(catalog: &Catalog, cache: &Path) -> Value {
+    let count = |kind: &str| {
+        catalog
+            .data
+            .functions
+            .iter()
+            .filter(|function| function.kind == kind)
+            .count()
+    };
+    json!({
+        "Emacs": catalog.emacs,
+        "Version": catalog.data.version,
+        "CacheFile": catalog.cache_file,
+        "StdlibDirectory": catalog.stdlib_dir(cache),
+        "Functions": catalog.data.functions.len(),
+        "Subrs": count("subr"),
+        "SpecialForms": count("special-form"),
+        "Macros": count("macro"),
+        "Autoloads": catalog.data.functions.iter().filter(|function| function.autoload).count(),
+        "Variables": catalog.data.variables.len(),
+        "Features": catalog.data.features.len(),
+        "Libraries": catalog.libraries().count(),
+    })
+}
+
+fn locate(emacs: Option<&Path>) -> io::Result<PathBuf> {
+    let configured = trust::config_dir()
+        .ok()
+        .and_then(|dir| UserConfig::load(&dir).ok())
+        .and_then(|config| config.emacs_path);
+    catalog::locate_emacs(emacs, configured.as_deref(), &[])
+}
+
+fn catalog_command(command: CatalogCommand) -> io::Result<Value> {
+    let cache = catalog::cache_dir()?;
+    match command {
+        CatalogCommand::BuildCatalog { emacs, force } => {
+            let emacs = locate(emacs.as_deref())?;
+            let built = Catalog::load_or_build(&emacs, &cache, force)?;
+            let mut value = summary(&built.catalog, &cache);
+            value["Cached"] = json!(built.cached);
+            value["DurationMs"] = json!(built.duration.as_millis() as u64);
+            Ok(value)
+        }
+        CatalogCommand::ShowCatalog { emacs } => {
+            let emacs = locate(emacs.as_deref())?;
+            let catalog = Catalog::cached(&emacs, &cache)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "No catalog for {}; run `elsmith catalog build-catalog`",
+                        emacs.display()
+                    ),
+                )
+            })?;
+            Ok(summary(&catalog, &cache))
+        }
+    }
 }
 
 fn display(output: Output, value: Value) -> io::Result<()> {
@@ -155,11 +234,13 @@ fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
                 None if cli.debug => Box::new(io::stderr()),
                 None => Box::new(io::sink()),
             };
-            if cli.debug && emacs.is_some() {
-                let _ = writeln!(log, "This milestone runs without Emacs");
-            }
-            let result = lsp::run(io::stdin().lock(), io::stdout().lock(), &mut log)
-                .map_err(|err| (255, err))?;
+            let result = lsp::run(
+                io::stdin().lock(),
+                io::stdout().lock(),
+                &mut log,
+                lsp::Options { emacs },
+            )
+            .map_err(|err| (255, err))?;
             return Ok(result as u8);
         }
         Command::Check(Check::CheckFile { file, emacs }) => {
@@ -168,6 +249,7 @@ fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
             }
             check_file(&file).map_err(classify_cli_error)?
         }
+        Command::Catalog(command) => catalog_command(command).map_err(classify_cli_error)?,
         Command::Trust(action) => {
             let dir = trust::config_dir().map_err(|err| (255, err))?;
             let allowlist = match action {

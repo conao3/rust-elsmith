@@ -1,0 +1,16 @@
+basic.el:355:binding-variable:item
+basic.el:360:bound-variable:items
+basic.el:366:bound-variable:total
+basic.el:380:special-form:setq
+basic.el:385:bound-variable:total
+basic.el:392:function:+
+basic.el:394:bound-variable:total
+basic.el:400:bound-variable:item
+basic.el:406:function:length
+basic.el:413:bound-variable:名前
+forms.el:201:defvar:forms-option
+forms.el:251:group:forms
+forms.el:625:special-form:setq
+forms.el:630:bound-variable:value
+forms.el:637:function:-
+forms.el:639:bound-variable:value

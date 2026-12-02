@@ -41,14 +41,14 @@ impl Form {
         }
     }
 
-    fn items(&self) -> Option<&[Form]> {
+    pub fn items(&self) -> Option<&[Form]> {
         match self {
             Form::List { items, .. } => Some(items),
             _ => None,
         }
     }
 
-    fn quoted(&self) -> Option<&Form> {
+    pub fn quoted(&self) -> Option<&Form> {
         match self {
             Form::Prefixed {
                 prefix: Kind::Quote | Kind::Function,
@@ -209,6 +209,10 @@ pub struct Analysis {
     pub definitions: Vec<Definition>,
     pub binders: Vec<Binder>,
     pub shorthands: Vec<(String, String)>,
+    pub heads: Vec<(usize, usize)>,
+    pub constants: Vec<(usize, usize)>,
+    pub ampersands: Vec<(usize, usize)>,
+    pub symbols: Vec<(usize, usize, &'static str)>,
 }
 
 pub fn shorthands(text: &str) -> Vec<(String, String)> {
@@ -413,6 +417,9 @@ impl<'a> Walker<'a> {
     fn occurrence(&mut self, form: &Form, space: Space, role: Role) -> Option<String> {
         let (name, constant, start, end) = self.symbol(form)?;
         if constant && matches!(space, Space::Value) {
+            if role == Role::Reference && name.starts_with(':') {
+                self.out.constants.push((start, end));
+            }
             return None;
         }
         let mut binder = None;
@@ -661,9 +668,10 @@ impl<'a> Walker<'a> {
     fn args(&mut self, forms: &[Form], kind: ArgList) {
         let mut section = "";
         for form in forms {
-            if let Some((name, ..)) = self.symbol(form)
+            if let Some((name, _, start, end)) = self.symbol(form)
                 && LAMBDA_KEYWORDS.contains(&name.as_str())
             {
+                self.out.ampersands.push((start, end));
                 section = LAMBDA_KEYWORDS
                     .iter()
                     .find(|keyword| **keyword == name)
@@ -801,6 +809,8 @@ impl<'a> Walker<'a> {
             return;
         };
         let saved = std::mem::replace(&mut self.range, form.range());
+        let (start, end) = first.range();
+        self.out.heads.push((start, end));
         self.dispatch(&head, first, items);
         self.range = saved;
     }
@@ -864,6 +874,21 @@ impl<'a> Walker<'a> {
                     }
                     for handler in rest.iter().skip(2) {
                         if let Some(handler) = handler.items() {
+                            if let Some(condition) = handler.first() {
+                                let names = match condition {
+                                    Form::List { items, .. } => items.iter().collect(),
+                                    other => vec![other],
+                                };
+                                for name in names {
+                                    if let Some((symbol, constant, start, end)) =
+                                        walker.symbol(name)
+                                        && !constant
+                                        && symbol != ":success"
+                                    {
+                                        walker.out.symbols.push((start, end, "condition"));
+                                    }
+                                }
+                            }
                             walker.body(handler.get(1..).unwrap_or_default());
                         }
                     }
@@ -1302,6 +1327,18 @@ impl<'a> Walker<'a> {
             }
             _ => {
                 let known_macro = self.macros.contains(&head);
+                let role = match head.as_str() {
+                    "signal" => Some("condition"),
+                    "throw" => Some("throw-tag"),
+                    _ => None,
+                };
+                if let Some(role) = role
+                    && !known_macro
+                    && let Some(tag) = arg(0).and_then(Form::quoted)
+                    && let Some((_, false, start, end)) = self.symbol(tag)
+                {
+                    self.out.symbols.push((start, end, role));
+                }
                 self.occurrence(first, Space::Function, Role::Reference);
                 let previous = self.certain;
                 if known_macro {

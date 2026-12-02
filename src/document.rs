@@ -154,6 +154,14 @@ impl Documents {
         Some(())
     }
 
+    pub(crate) fn entry(&self, uri: &str) -> Option<(&String, &Document)> {
+        self.0.get_key_value(uri)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &Document)> {
+        self.0.iter()
+    }
+
     pub(crate) fn get(&self, uri: &str) -> Option<&Document> {
         self.0.get(uri)
     }

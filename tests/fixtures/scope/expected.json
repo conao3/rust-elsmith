@@ -1,0 +1,919 @@
+{
+  "heads": {
+    "*": "function",
+    "+": "function",
+    "-": "function",
+    "/": "function",
+    "1+": "function",
+    ">": "function",
+    "car": "function",
+    "cl-defun": "macro",
+    "concat": "function",
+    "condition-case": "special-form",
+    "defconst": "special-form",
+    "defcustom": "macro",
+    "defmacro": "macro",
+    "defun": "macro",
+    "defvar": "special-form",
+    "dolist": "macro",
+    "error": "function",
+    "format": "function",
+    "forms-twice": "macro",
+    "funcall": "function",
+    "if": "special-form",
+    "if-let*": "macro",
+    "lambda": "macro",
+    "length": "function",
+    "let": "special-form",
+    "let*": "special-form",
+    "list": "function",
+    "mapcar": "function",
+    "message": "function",
+    "numberp": "function",
+    "or": "special-form",
+    "provide": "function",
+    "require": "function",
+    "setq": "special-form",
+    "signal": "function",
+    "unless": "macro",
+    "when": "macro"
+  },
+  "files": {
+    "basic.el": [
+      {
+        "pos": 60,
+        "role": "special-form",
+        "name": "defvar",
+        "def": null
+      },
+      {
+        "pos": 67,
+        "role": "defvar",
+        "name": "basic-count",
+        "def": null
+      },
+      {
+        "pos": 83,
+        "role": "macro",
+        "name": "defun",
+        "def": null
+      },
+      {
+        "pos": 89,
+        "role": "defun",
+        "name": "basic-add",
+        "def": null
+      },
+      {
+        "pos": 100,
+        "role": "binding-variable",
+        "name": "a",
+        "def": 100
+      },
+      {
+        "pos": 102,
+        "role": "ampersand",
+        "name": "&optional",
+        "def": null
+      },
+      {
+        "pos": 112,
+        "role": "binding-variable",
+        "name": "b",
+        "def": 112
+      },
+      {
+        "pos": 152,
+        "role": "special-form",
+        "name": "let",
+        "def": null
+      },
+      {
+        "pos": 158,
+        "role": "binding-variable",
+        "name": "c",
+        "def": 158
+      },
+      {
+        "pos": 161,
+        "role": "function",
+        "name": "+",
+        "def": null
+      },
+      {
+        "pos": 163,
+        "role": "bound-variable",
+        "name": "a",
+        "def": 100
+      },
+      {
+        "pos": 166,
+        "role": "special-form",
+        "name": "or",
+        "def": null
+      },
+      {
+        "pos": 169,
+        "role": "bound-variable",
+        "name": "b",
+        "def": 112
+      },
+      {
+        "pos": 182,
+        "role": "macro",
+        "name": "when",
+        "def": null
+      },
+      {
+        "pos": 188,
+        "role": "function",
+        "name": ">",
+        "def": null
+      },
+      {
+        "pos": 190,
+        "role": "bound-variable",
+        "name": "c",
+        "def": 158
+      },
+      {
+        "pos": 192,
+        "role": "free-variable",
+        "name": "basic-count",
+        "def": null
+      },
+      {
+        "pos": 212,
+        "role": "special-form",
+        "name": "setq",
+        "def": null
+      },
+      {
+        "pos": 217,
+        "role": "free-variable",
+        "name": "basic-count",
+        "def": null
+      },
+      {
+        "pos": 229,
+        "role": "bound-variable",
+        "name": "c",
+        "def": 158
+      },
+      {
+        "pos": 238,
+        "role": "function",
+        "name": "mapcar",
+        "def": null
+      },
+      {
+        "pos": 247,
+        "role": "function",
+        "name": "1+",
+        "def": null
+      },
+      {
+        "pos": 251,
+        "role": "function",
+        "name": "list",
+        "def": null
+      },
+      {
+        "pos": 256,
+        "role": "bound-variable",
+        "name": "c",
+        "def": 158
+      },
+      {
+        "pos": 263,
+        "role": "constant",
+        "name": ":kw",
+        "def": null
+      },
+      {
+        "pos": 278,
+        "role": "macro",
+        "name": "defun",
+        "def": null
+      },
+      {
+        "pos": 284,
+        "role": "defun",
+        "name": "basic-loop",
+        "def": null
+      },
+      {
+        "pos": 296,
+        "role": "binding-variable",
+        "name": "items",
+        "def": 296
+      },
+      {
+        "pos": 306,
+        "role": "special-form",
+        "name": "let*",
+        "def": null
+      },
+      {
+        "pos": 313,
+        "role": "binding-variable",
+        "name": "total",
+        "def": 313
+      },
+      {
+        "pos": 332,
+        "role": "binding-variable",
+        "name": "名前",
+        "def": 332
+      },
+      {
+        "pos": 347,
+        "role": "macro",
+        "name": "dolist",
+        "def": null
+      },
+      {
+        "pos": 423,
+        "role": "macro",
+        "name": "defun",
+        "def": null
+      },
+      {
+        "pos": 429,
+        "role": "defun",
+        "name": "basic-shadow",
+        "def": null
+      },
+      {
+        "pos": 443,
+        "role": "binding-variable",
+        "name": "x",
+        "def": 443
+      },
+      {
+        "pos": 449,
+        "role": "special-form",
+        "name": "let",
+        "def": null
+      },
+      {
+        "pos": 455,
+        "role": "binding-variable",
+        "name": "x",
+        "def": 455
+      },
+      {
+        "pos": 458,
+        "role": "function",
+        "name": "1+",
+        "def": null
+      },
+      {
+        "pos": 461,
+        "role": "bound-variable",
+        "name": "x",
+        "def": 443
+      },
+      {
+        "pos": 471,
+        "role": "macro",
+        "name": "lambda",
+        "def": null
+      },
+      {
+        "pos": 479,
+        "role": "binding-variable",
+        "name": "y",
+        "def": 479
+      },
+      {
+        "pos": 483,
+        "role": "function",
+        "name": "list",
+        "def": null
+      },
+      {
+        "pos": 488,
+        "role": "bound-variable",
+        "name": "x",
+        "def": 455
+      },
+      {
+        "pos": 490,
+        "role": "bound-variable",
+        "name": "y",
+        "def": 479
+      },
+      {
+        "pos": 497,
+        "role": "macro",
+        "name": "defun",
+        "def": null
+      },
+      {
+        "pos": 503,
+        "role": "defun",
+        "name": "basic-handler",
+        "def": null
+      },
+      {
+        "pos": 523,
+        "role": "special-form",
+        "name": "condition-case",
+        "def": null
+      },
+      {
+        "pos": 538,
+        "role": "binding-variable",
+        "name": "err",
+        "def": 538
+      },
+      {
+        "pos": 549,
+        "role": "function",
+        "name": "car",
+        "def": null
+      },
+      {
+        "pos": 563,
+        "role": "condition",
+        "name": "error",
+        "def": null
+      },
+      {
+        "pos": 570,
+        "role": "function",
+        "name": "message",
+        "def": null
+      },
+      {
+        "pos": 583,
+        "role": "bound-variable",
+        "name": "err",
+        "def": 538
+      },
+      {
+        "pos": 592,
+        "role": "macro",
+        "name": "defun",
+        "def": null
+      },
+      {
+        "pos": 598,
+        "role": "defun",
+        "name": "basic-special",
+        "def": null
+      },
+      {
+        "pos": 618,
+        "role": "special-form",
+        "name": "let",
+        "def": null
+      },
+      {
+        "pos": 624,
+        "role": "shadowing-variable",
+        "name": "case-fold-search",
+        "def": 624
+      },
+      {
+        "pos": 650,
+        "role": "special-form",
+        "name": "if",
+        "def": null
+      },
+      {
+        "pos": 653,
+        "role": "shadowed-variable",
+        "name": "case-fold-search",
+        "def": 624
+      },
+      {
+        "pos": 678,
+        "role": "special-form",
+        "name": "defvar",
+        "def": null
+      },
+      {
+        "pos": 685,
+        "role": "special-variable-declaration",
+        "name": "basic-declared",
+        "def": null
+      },
+      {
+        "pos": 702,
+        "role": "function",
+        "name": "require",
+        "def": null
+      },
+      {
+        "pos": 711,
+        "role": "feature",
+        "name": "seq",
+        "def": null
+      },
+      {
+        "pos": 717,
+        "role": "function",
+        "name": "provide",
+        "def": null
+      },
+      {
+        "pos": 726,
+        "role": "deffeature",
+        "name": "basic",
+        "def": null
+      }
+    ],
+    "dynamic.el": [
+      {
+        "pos": 74,
+        "role": "special-form",
+        "name": "defvar",
+        "def": null
+      },
+      {
+        "pos": 81,
+        "role": "defvar",
+        "name": "dynamic-level",
+        "def": null
+      },
+      {
+        "pos": 99,
+        "role": "macro",
+        "name": "defun",
+        "def": null
+      },
+      {
+        "pos": 105,
+        "role": "defun",
+        "name": "dynamic-run",
+        "def": null
+      },
+      {
+        "pos": 118,
+        "role": "binding-variable",
+        "name": "value",
+        "def": 118
+      },
+      {
+        "pos": 128,
+        "role": "special-form",
+        "name": "let",
+        "def": null
+      },
+      {
+        "pos": 134,
+        "role": "shadowing-variable",
+        "name": "dynamic-level",
+        "def": 134
+      },
+      {
+        "pos": 149,
+        "role": "function",
+        "name": "1+",
+        "def": null
+      },
+      {
+        "pos": 152,
+        "role": "free-variable",
+        "name": "dynamic-level",
+        "def": null
+      },
+      {
+        "pos": 177,
+        "role": "binding-variable",
+        "name": "other",
+        "def": 177
+      },
+      {
+        "pos": 183,
+        "role": "bound-variable",
+        "name": "value",
+        "def": 118
+      },
+      {
+        "pos": 196,
+        "role": "special-form",
+        "name": "setq",
+        "def": null
+      },
+      {
+        "pos": 201,
+        "role": "bound-variable",
+        "name": "other",
+        "def": 177
+      },
+      {
+        "pos": 208,
+        "role": "function",
+        "name": "*",
+        "def": null
+      },
+      {
+        "pos": 210,
+        "role": "bound-variable",
+        "name": "other",
+        "def": 177
+      },
+      {
+        "pos": 216,
+        "role": "shadowed-variable",
+        "name": "dynamic-level",
+        "def": 134
+      },
+      {
+        "pos": 237,
+        "role": "function",
+        "name": "funcall",
+        "def": null
+      },
+      {
+        "pos": 247,
+        "role": "function",
+        "name": "ignore",
+        "def": null
+      },
+      {
+        "pos": 254,
+        "role": "bound-variable",
+        "name": "other",
+        "def": 177
+      }
+    ],
+    "forms.el": [
+      {
+        "pos": 57,
+        "role": "function",
+        "name": "require",
+        "def": null
+      },
+      {
+        "pos": 66,
+        "role": "feature",
+        "name": "cl-lib",
+        "def": null
+      },
+      {
+        "pos": 75,
+        "role": "macro",
+        "name": "defmacro",
+        "def": null
+      },
+      {
+        "pos": 84,
+        "role": "defmacro",
+        "name": "forms-twice",
+        "def": null
+      },
+      {
+        "pos": 97,
+        "role": "binding-variable",
+        "name": "form",
+        "def": 97
+      },
+      {
+        "pos": 131,
+        "role": "function",
+        "name": "list",
+        "def": null
+      },
+      {
+        "pos": 143,
+        "role": "bound-variable",
+        "name": "form",
+        "def": 97
+      },
+      {
+        "pos": 148,
+        "role": "bound-variable",
+        "name": "form",
+        "def": 97
+      },
+      {
+        "pos": 156,
+        "role": "special-form",
+        "name": "defconst",
+        "def": null
+      },
+      {
+        "pos": 165,
+        "role": "defvar",
+        "name": "forms-limit",
+        "def": null
+      },
+      {
+        "pos": 191,
+        "role": "macro",
+        "name": "defcustom",
+        "def": null
+      },
+      {
+        "pos": 259,
+        "role": "macro",
+        "name": "cl-defun",
+        "def": null
+      },
+      {
+        "pos": 268,
+        "role": "defun",
+        "name": "forms-keys",
+        "def": null
+      },
+      {
+        "pos": 280,
+        "role": "binding-variable",
+        "name": "a",
+        "def": 280
+      },
+      {
+        "pos": 282,
+        "role": "ampersand",
+        "name": "&key",
+        "def": null
+      },
+      {
+        "pos": 295,
+        "role": "function",
+        "name": "eq",
+        "def": null
+      },
+      {
+        "pos": 288,
+        "role": "binding-variable",
+        "name": "test",
+        "def": 288
+      },
+      {
+        "pos": 299,
+        "role": "binding-variable",
+        "name": "key",
+        "def": 299
+      },
+      {
+        "pos": 307,
+        "role": "function",
+        "name": "list",
+        "def": null
+      },
+      {
+        "pos": 312,
+        "role": "bound-variable",
+        "name": "a",
+        "def": 280
+      },
+      {
+        "pos": 314,
+        "role": "bound-variable",
+        "name": "test",
+        "def": 288
+      },
+      {
+        "pos": 319,
+        "role": "bound-variable",
+        "name": "key",
+        "def": 299
+      },
+      {
+        "pos": 326,
+        "role": "macro",
+        "name": "defun",
+        "def": null
+      },
+      {
+        "pos": 332,
+        "role": "defun",
+        "name": "forms-closure",
+        "def": null
+      },
+      {
+        "pos": 347,
+        "role": "binding-variable",
+        "name": "n",
+        "def": 347
+      },
+      {
+        "pos": 353,
+        "role": "special-form",
+        "name": "let",
+        "def": null
+      },
+      {
+        "pos": 359,
+        "role": "binding-variable",
+        "name": "step",
+        "def": 359
+      },
+      {
+        "pos": 365,
+        "role": "macro",
+        "name": "lambda",
+        "def": null
+      },
+      {
+        "pos": 373,
+        "role": "binding-variable",
+        "name": "k",
+        "def": 373
+      },
+      {
+        "pos": 377,
+        "role": "function",
+        "name": "+",
+        "def": null
+      },
+      {
+        "pos": 379,
+        "role": "bound-variable",
+        "name": "k",
+        "def": 373
+      },
+      {
+        "pos": 381,
+        "role": "bound-variable",
+        "name": "n",
+        "def": 347
+      },
+      {
+        "pos": 392,
+        "role": "function",
+        "name": "funcall",
+        "def": null
+      },
+      {
+        "pos": 400,
+        "role": "bound-variable",
+        "name": "step",
+        "def": 359
+      },
+      {
+        "pos": 405,
+        "role": "free-variable",
+        "name": "forms-limit",
+        "def": null
+      },
+      {
+        "pos": 421,
+        "role": "macro",
+        "name": "defun",
+        "def": null
+      },
+      {
+        "pos": 427,
+        "role": "defun",
+        "name": "forms-guard",
+        "def": null
+      },
+      {
+        "pos": 440,
+        "role": "binding-variable",
+        "name": "value",
+        "def": 440
+      },
+      {
+        "pos": 450,
+        "role": "macro",
+        "name": "unless",
+        "def": null
+      },
+      {
+        "pos": 458,
+        "role": "function",
+        "name": "numberp",
+        "def": null
+      },
+      {
+        "pos": 466,
+        "role": "bound-variable",
+        "name": "value",
+        "def": 440
+      },
+      {
+        "pos": 478,
+        "role": "non-local-exit",
+        "name": "signal",
+        "def": null
+      },
+      {
+        "pos": 486,
+        "role": "condition",
+        "name": "wrong-type-argument",
+        "def": null
+      },
+      {
+        "pos": 507,
+        "role": "function",
+        "name": "list",
+        "def": null
+      },
+      {
+        "pos": 521,
+        "role": "bound-variable",
+        "name": "value",
+        "def": 440
+      },
+      {
+        "pos": 533,
+        "role": "macro",
+        "name": "if-let*",
+        "def": null
+      },
+      {
+        "pos": 543,
+        "role": "binding-variable",
+        "name": "half",
+        "def": 543
+      },
+      {
+        "pos": 549,
+        "role": "function",
+        "name": "/",
+        "def": null
+      },
+      {
+        "pos": 551,
+        "role": "bound-variable",
+        "name": "value",
+        "def": 440
+      },
+      {
+        "pos": 574,
+        "role": "binding-variable",
+        "name": "positive",
+        "def": 574
+      },
+      {
+        "pos": 584,
+        "role": "function",
+        "name": ">",
+        "def": null
+      },
+      {
+        "pos": 586,
+        "role": "bound-variable",
+        "name": "half",
+        "def": 543
+      },
+      {
+        "pos": 602,
+        "role": "bound-variable",
+        "name": "half",
+        "def": 543
+      },
+      {
+        "pos": 612,
+        "role": "macro",
+        "name": "forms-twice",
+        "def": null
+      },
+      {
+        "pos": 651,
+        "role": "macro",
+        "name": "defun",
+        "def": null
+      },
+      {
+        "pos": 657,
+        "role": "defun",
+        "name": "forms-strings",
+        "def": null
+      },
+      {
+        "pos": 672,
+        "role": "binding-variable",
+        "name": "s",
+        "def": 672
+      },
+      {
+        "pos": 678,
+        "role": "function",
+        "name": "concat",
+        "def": null
+      },
+      {
+        "pos": 689,
+        "role": "bound-variable",
+        "name": "s",
+        "def": 672
+      },
+      {
+        "pos": 692,
+        "role": "function",
+        "name": "format",
+        "def": null
+      },
+      {
+        "pos": 705,
+        "role": "function",
+        "name": "length",
+        "def": null
+      },
+      {
+        "pos": 712,
+        "role": "bound-variable",
+        "name": "s",
+        "def": 672
+      }
+    ]
+  }
+}
