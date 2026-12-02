@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 const EXTRACTOR: &str = include_str!("catalog/extract.el");
 const TIMEOUT: Duration = Duration::from_secs(60);
 

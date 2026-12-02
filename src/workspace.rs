@@ -181,6 +181,16 @@ impl Workspace {
     }
 
     pub fn mark_changed(&self, path: PathBuf) {
+        let path = fs::canonicalize(&path).unwrap_or_else(|_| {
+            match (
+                path.parent()
+                    .and_then(|parent| fs::canonicalize(parent).ok()),
+                path.file_name(),
+            ) {
+                (Some(parent), Some(name)) => parent.join(name),
+                _ => path.clone(),
+            }
+        });
         if let Ok(mut set) = self.changes.lock() {
             set.insert(path);
         }
@@ -247,7 +257,9 @@ impl Workspace {
 
     pub fn by_uri(&self, uri: &str) -> Option<&FileIndex> {
         let path = url::Url::parse(uri).ok()?.to_file_path().ok()?;
-        self.files.get(&path)
+        self.files
+            .get(&path)
+            .or_else(|| self.files.get(&fs::canonicalize(&path).ok()?))
     }
 }
 

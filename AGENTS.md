@@ -5,7 +5,7 @@ Elsmith is an Emacs Lisp language server. The M2 executable synchronizes text ov
 - Use English for code, tests, commit messages and documentation.
 - Keep pure protocol and editing rules in Lean and call the generated Rust functions from the server.
 - Keep JSON, stdio framing, document storage, the syntax tree, the macro recognizer, the atomic response claim, the workspace index, the catalog and filesystem operations in Rust.
-- Read project files (`elsmith.toml`, `Keg`, `Eask`, `Cask`, `.dir-locals.el`) as data with the Rust parser. Never evaluate them, and never let them choose the Emacs binary.
+- Treat project files (`elsmith.toml`, `Keg`, `Eask`, `Cask`, `.dir-locals.el`) as data parsed in Rust. Never evaluate them, and never let them choose the Emacs binary.
 - Run the catalog extractor only with an absolute Emacs path from `--emacs`, the user `config.toml` or `PATH`, in an empty temporary directory with a cleared environment.
 - Keep the parser faithful to `read0` in Emacs 31.1 `src/lread.c`. `make corpus` must report zero error nodes and zero form-count mismatches against Emacs `read`.
 - Stage `lean/` and `.leanfran/cache/` with any source change to a `lean!` block.
@@ -64,7 +64,7 @@ Every function has zero untested and zero timed-out mutants. Untyped mutants are
 ## Verification
 
 - `nix fmt -- --ci` checks formatting.
-- `nix develop --command make check` runs format, lint, Lean proofs, generated-file checks and Rust tests. The tests include the Emacs 31.1 `lisp/` corpus and a catalog built from the devShell Emacs, so run them in the devShell. A fake Emacs install covers the `.el.gz`, C source present, C source absent and no-Emacs cases without a real Emacs.
+- `nix develop --command make check` runs format, lint, Lean proofs, generated-file checks and Rust tests. The tests include the Emacs 31.1 `lisp/` corpus and a catalog built from the devShell Emacs, so run them in the devShell. Tests with a fake Emacs installation cover an `.el.gz` library and installed and missing C sources, and another test runs with no Emacs at all.
 - `nix develop --command make corpus` prints the corpus statistics: lossless files, error nodes, form-count mismatches against Emacs `read`, incremental edits and analysis counts.
 - `nix develop --command make lexical-oracle` regenerates the expected cookies of `tests/fixtures/lexical/` with Emacs.
 - `nix develop --command make scope-oracle` regenerates the `elisp-scope` roles of `tests/fixtures/scope/` with Emacs.

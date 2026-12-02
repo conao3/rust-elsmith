@@ -69,7 +69,7 @@
               (def (ignore-errors (indirect-function symbol)))
               (autoload (autoloadp def))
               (kind (cond ((special-form-p def) "special-form")
-                          (autoload (if (eq (nth 4 def) 'macro) "macro" "function"))
+                          (autoload (if (memq (nth 4 def) '(macro t)) "macro" "function"))
                           ((macrop def) "macro")
                           ((subr-primitive-p def) "subr")
                           (t "function")))
@@ -130,7 +130,7 @@
     (let ((coding-system-for-write 'no-conversion))
       (write-region
        (json-serialize
-        (list :schema 1
+        (list :schema 2
               :version emacs-version
               :lispDirectory lisp-directory
               :dataDirectory data-directory

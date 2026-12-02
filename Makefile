@@ -19,6 +19,7 @@ audit:
 check-protocol: build
 	mkdir -p test-out
 	rm -f test-out/strict.ndjson test-out/proxy.ndjson test-out/proxy-full.ndjson
+	XDG_CACHE_HOME=$(CURDIR)/test-out/cache target/debug/elsmith catalog build-catalog > test-out/catalog.json
 	XDG_CACHE_HOME=$(CURDIR)/test-out/cache lsp-touchstone check check-server --record-file test-out/strict.ndjson --open-file tests/fixtures/sample.el --language-id emacs-lisp --server-command-args target/debug/elsmith server run-server > test-out/strict.json
 	python3 tests/protocol_proxy.py
 	lsp-touchstone check check-record --target both --record-file test-out/proxy.ndjson > test-out/proxy.json

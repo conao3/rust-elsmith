@@ -90,7 +90,7 @@ impl Install {
             json!({"name": name, "kind": kind, "usage": usage, "doc": doc, "file": file, "autoload": autoload, "alias": null})
         };
         let catalog = json!({
-            "schema": 1,
+            "schema": 2,
             "version": "31.1",
             "lispDirectory": lisp_text,
             "dataDirectory": share.join("etc"),
@@ -160,8 +160,19 @@ impl Install {
     }
 
     fn session(&self, emacs: Option<&Path>, messages: &[Value]) -> (Output, Vec<Value>) {
+        self.session_with_path(emacs, Path::new(""), messages)
+    }
+
+    fn session_with_path(
+        &self,
+        emacs: Option<&Path>,
+        path: &Path,
+        messages: &[Value],
+    ) -> (Output, Vec<Value>) {
         let mut command = self.command();
-        command.args(["server", "run-server", "--debug"]);
+        command
+            .env("PATH", path)
+            .args(["server", "run-server", "--debug"]);
         if let Some(emacs) = emacs {
             command.arg("--emacs").arg(emacs);
         }
@@ -178,8 +189,31 @@ impl Install {
             }
         }
         let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let replies = responses(&output.stdout);
         (output, replies)
+    }
+
+    fn main_session(&self, emacs: Option<&Path>, requests: &[(u32, &str, Value)]) -> Vec<Value> {
+        let main = self.uri("main.el");
+        let mut messages = initialize(
+            &self.workspace,
+            json!({"textDocument": {"hover": {"contentFormat": ["markdown"]}}}),
+        )
+        .to_vec();
+        messages.push(open(&main, MAIN));
+        messages.push(open(&self.uri("sibling.el"), SIBLING));
+        for (id, method, params) in requests {
+            let mut params = params.clone();
+            params["textDocument"] = json!({"uri": main});
+            messages.push(request(*id, method, params));
+        }
+        messages.extend(finish());
+        self.session(emacs, &messages).1
     }
 
     fn uri(&self, name: &str) -> String {
@@ -242,62 +276,29 @@ fn range_text(uri: &str, range: &Value) -> String {
     lines[line("start")][character("start")..character("end")].to_owned()
 }
 
-#[test]
-fn stdlib_c_source_and_unsaved_workspace_files_resolve() {
-    let install = Install::new();
-    let main = install.uri("main.el");
-    let sibling = install.uri("sibling.el");
-    let doc = json!({"uri": main});
-    let position = |needle: &str| at(MAIN, needle);
-    let capabilities = json!({
-        "textDocument": {
-            "hover": {"contentFormat": ["markdown"]},
-            "completion": {"completionItem": {"resolveSupport": {"properties": ["additionalTextEdits"]}}}
-        }
-    });
-    let mut messages = initialize(&install.workspace, capabilities).to_vec();
-    messages.push(open(&main, MAIN));
-    messages.push(open(&sibling, SIBLING));
-    for (id, needle) in [
-        (10, "fake-filter #'"),
-        (11, "car items"),
-        (12, "mapcar #'"),
-        (13, "fake-autoloaded items"),
-        (14, "sibling-new items"),
-        (15, "disk-only items"),
-        (16, "fake-seq)"),
-    ] {
-        messages.push(request(
-            id,
-            "textDocument/definition",
-            json!({"textDocument": doc, "position": position(needle)}),
-        ));
-    }
-    messages.push(request(
-        20,
-        "textDocument/hover",
-        json!({"textDocument": doc, "position": position("mapcar #'")}),
-    ));
-    messages.push(request(
-        21,
-        "textDocument/hover",
-        json!({"textDocument": doc, "position": position("car items")}),
-    ));
-    messages.push(request(22, "textDocument/references", json!({"textDocument": doc, "position": position("sibling-new items"), "context": {"includeDeclaration": true}})));
-    messages.push(request(23, "workspace/symbol", json!({"query": "sibling"})));
-    messages.push(request(
-        24,
-        "textDocument/completion",
-        json!({"textDocument": doc, "position": {"line": 8, "character": 6}}),
-    ));
-    messages.extend(finish());
-    let (output, replies) = install.session(Some(&install.emacs), &messages);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+fn definition_at(needle: &str) -> Value {
+    json!({"position": at(MAIN, needle)})
+}
 
+#[test]
+fn stdlib_el_gz_definitions_open_a_read_only_cache_copy() {
+    let install = Install::new();
+    let replies = install.main_session(
+        Some(&install.emacs),
+        &[
+            (
+                10,
+                "textDocument/definition",
+                definition_at("fake-filter #'"),
+            ),
+            (
+                11,
+                "textDocument/definition",
+                definition_at("fake-autoloaded items"),
+            ),
+            (12, "textDocument/definition", definition_at("fake-seq)")),
+        ],
+    );
     let stdlib = by_id(&replies, 10);
     let target = stdlib[0]["uri"].as_str().unwrap();
     let cached = url::Url::parse(target).unwrap().to_file_path().unwrap();
@@ -306,40 +307,61 @@ fn stdlib_c_source_and_unsaved_workspace_files_resolve() {
         "{target}"
     );
     assert!(cached.ends_with("emacs-lisp/fake-seq.el"));
+    assert!(cached.starts_with(&install.cache));
     assert_eq!(fs::read_to_string(&cached).unwrap(), SEQ);
     assert_eq!(
         fs::metadata(&cached).unwrap().permissions().mode() & 0o222,
         0
     );
     assert_eq!(range_text(target, &stdlib[0]["range"]), "fake-filter");
+    let autoloaded = by_id(&replies, 11);
+    assert_eq!(autoloaded[0]["uri"].as_str().unwrap(), target);
+    assert_eq!(
+        range_text(target, &autoloaded[0]["range"]),
+        "fake-autoloaded"
+    );
+    let feature = by_id(&replies, 12);
+    assert_eq!(feature[0]["uri"].as_str().unwrap(), target);
+    assert_eq!(range_text(target, &feature[0]["range"]), "fake-seq");
+    assert!(install.lisp.join("emacs-lisp/fake-seq.el.gz").is_file());
+}
 
-    let c_source = by_id(&replies, 11);
+#[test]
+fn c_source_present_opens_the_defun() {
+    let install = Install::new();
+    let replies = install.main_session(
+        Some(&install.emacs),
+        &[
+            (10, "textDocument/definition", definition_at("car items")),
+            (11, "textDocument/hover", definition_at("car items")),
+        ],
+    );
+    let c_source = by_id(&replies, 10);
     let data_c = c_source[0]["uri"].as_str().unwrap();
     assert!(
         data_c.ends_with("/install/share/emacs/31.1/src/data.c"),
         "{data_c}"
     );
     assert_eq!(range_text(data_c, &c_source[0]["range"]), "\"car\"");
-
-    assert_eq!(by_id(&replies, 12), &json!([]));
-    let autoloaded = by_id(&replies, 13);
-    assert_eq!(autoloaded[0]["uri"].as_str().unwrap(), target);
-    assert_eq!(
-        range_text(target, &autoloaded[0]["range"]),
-        "fake-autoloaded"
+    let hover = by_id(&replies, 11)["contents"]["value"].as_str().unwrap();
+    assert!(
+        hover.contains("`src/data.c`") && !hover.contains("not installed"),
+        "{hover}"
     );
+}
 
-    assert_eq!(
-        by_id(&replies, 14),
-        &json!([{"uri": sibling, "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 18}}}])
+#[test]
+fn c_source_absent_gives_an_empty_definition_and_a_rich_hover() {
+    let install = Install::new();
+    let replies = install.main_session(
+        Some(&install.emacs),
+        &[
+            (10, "textDocument/definition", definition_at("mapcar #'")),
+            (11, "textDocument/hover", definition_at("mapcar #'")),
+        ],
     );
-    let disk = by_id(&replies, 15);
-    assert_eq!(disk[0]["uri"], install.uri("disk.el"));
-    let feature = by_id(&replies, 16);
-    assert_eq!(feature[0]["uri"].as_str().unwrap(), target);
-    assert_eq!(range_text(target, &feature[0]["range"]), "fake-seq");
-
-    let hover = by_id(&replies, 20)["contents"]["value"].as_str().unwrap();
+    assert_eq!(by_id(&replies, 10), &json!([]));
+    let hover = by_id(&replies, 11)["contents"]["value"].as_str().unwrap();
     assert!(hover.contains("(mapcar FUNCTION SEQUENCE)"), "{hover}");
     assert!(hover.contains("Built-in function"), "{hover}");
     assert!(hover.contains("source not installed"), "{hover}");
@@ -347,32 +369,107 @@ fn stdlib_c_source_and_unsaved_workspace_files_resolve() {
         hover.contains("Apply FUNCTION to each element of SEQUENCE."),
         "{hover}"
     );
-    let hover = by_id(&replies, 21)["contents"]["value"].as_str().unwrap();
-    assert!(
-        hover.contains("`src/data.c`") && !hover.contains("not installed"),
-        "{hover}"
-    );
+}
 
-    let references: Vec<&str> = by_id(&replies, 22)
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|location| location["uri"].as_str().unwrap())
-        .collect();
-    assert_eq!(references, vec![main.as_str(), sibling.as_str()]);
-    let names: Vec<&str> = by_id(&replies, 23)
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|symbol| symbol["name"].as_str().unwrap())
-        .collect();
+#[test]
+fn no_emacs_with_an_empty_path_still_serves_the_workspace() {
+    let install = Install::new();
+    let main = install.uri("main.el");
+    let doc = json!({"uri": main});
+    let mut messages = initialize(&install.workspace, json!({})).to_vec();
+    messages.push(open(&main, MAIN));
+    messages.push(request(
+        10,
+        "textDocument/hover",
+        json!({"textDocument": doc, "position": at(MAIN, "car items")}),
+    ));
+    messages.push(request(
+        11,
+        "textDocument/definition",
+        json!({"textDocument": doc, "position": at(MAIN, "car items")}),
+    ));
+    messages.push(request(
+        12,
+        "textDocument/definition",
+        json!({"textDocument": doc, "position": at(MAIN, "disk-only items")}),
+    ));
+    messages.push(request(
+        13,
+        "textDocument/completion",
+        json!({"textDocument": doc, "position": {"line": 8, "character": 6}}),
+    ));
+    messages.push(request(
+        14,
+        "textDocument/signatureHelp",
+        json!({"textDocument": doc, "position": {"line": 8, "character": 13}}),
+    ));
+    messages.push(request(
+        15,
+        "textDocument/semanticTokens/full",
+        json!({"textDocument": doc}),
+    ));
+    messages.extend(finish());
+    let (output, replies) = install.session(None, &messages);
+    let log = String::from_utf8_lossy(&output.stderr);
     assert!(
-        names.contains(&"sibling-new") && !names.contains(&"sibling-old"),
-        "{names:?}"
+        log.contains("No Emacs catalog: Emacs was not found"),
+        "{log}"
     );
-    let items = by_id(&replies, 24)["items"].as_array().unwrap();
+    assert!(by_id(&replies, 10).is_null());
+    assert!(by_id(&replies, 11).is_null());
+    assert_eq!(by_id(&replies, 12)[0]["uri"], install.uri("disk.el"));
+    let items = by_id(&replies, 13)["items"].as_array().unwrap();
     assert!(items.iter().any(|item| item["label"] == "disk-only"));
+    let signature = by_id(&replies, 14);
+    assert_eq!(signature["signatures"][0]["label"], "(disk-only X)");
+    assert_eq!(signature["activeParameter"], 0);
+    assert!(!by_id(&replies, 15)["data"].as_array().unwrap().is_empty());
+    assert!(!install.cache.exists());
+    assert!(!install.logs.join("count.txt").exists());
+}
 
+#[test]
+fn a_workspace_emacs_on_path_is_never_spawned() {
+    let install = Install::new();
+    let marker = install.root.join("spawned");
+    let workspace_emacs = install.workspace.join("emacs");
+    fs::write(
+        &workspace_emacs,
+        format!(
+            "#!{}\nprintf x > '{}'\n",
+            shell().display(),
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&workspace_emacs, fs::Permissions::from_mode(0o755)).unwrap();
+    let main = install.uri("main.el");
+    let mut messages = initialize(&install.workspace, json!({})).to_vec();
+    messages.push(open(&main, MAIN));
+    messages.push(request(
+        10,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": main}, "position": at(MAIN, "car items")}),
+    ));
+    messages.extend(finish());
+    let (output, replies) = install.session_with_path(None, &install.workspace, &messages);
+    assert!(by_id(&replies, 10).is_null());
+    assert!(!marker.exists());
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(log.contains("No Emacs catalog"), "{log}");
+}
+
+#[test]
+fn the_extractor_runs_isolated_and_only_once() {
+    let install = Install::new();
+    install.main_session(
+        Some(&install.emacs),
+        &[(10, "textDocument/hover", definition_at("car items"))],
+    );
+    install.main_session(
+        Some(&install.emacs),
+        &[(10, "textDocument/hover", definition_at("car items"))],
+    );
     let args = fs::read_to_string(install.logs.join("args.txt")).unwrap();
     assert!(args.starts_with("-Q\n--batch\n-l\n"), "{args}");
     let environment = fs::read_to_string(install.logs.join("env.txt")).unwrap();
@@ -392,12 +489,138 @@ fn stdlib_c_source_and_unsaved_workspace_files_resolve() {
         "*\n"
     );
     let cwd = fs::read_to_string(install.logs.join("cwd.txt")).unwrap();
-    assert!(!cwd.trim().starts_with(install.workspace.to_str().unwrap()));
+    assert!(
+        !cwd.trim().starts_with(install.root.to_str().unwrap()),
+        "{cwd}"
+    );
     assert_eq!(
         fs::read_to_string(install.logs.join("count.txt")).unwrap(),
         "x"
     );
-    let _ = &install.lisp;
+}
+
+#[test]
+fn unsaved_buffers_override_disk_across_files() {
+    let install = Install::new();
+    let main = install.uri("main.el");
+    let sibling = install.uri("sibling.el");
+    let replies = install.main_session(
+        Some(&install.emacs),
+        &[
+            (10, "textDocument/definition", definition_at("sibling-new items")),
+            (11, "textDocument/definition", definition_at("disk-only items")),
+            (12, "textDocument/references", json!({"position": at(MAIN, "sibling-new items"), "context": {"includeDeclaration": true}})),
+            (13, "workspace/symbol", json!({"query": "sibling"})),
+            (14, "textDocument/completion", json!({"position": {"line": 8, "character": 6}})),
+        ],
+    );
+    assert_eq!(
+        by_id(&replies, 10),
+        &json!([{"uri": sibling, "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 18}}}])
+    );
+    assert_eq!(by_id(&replies, 11)[0]["uri"], install.uri("disk.el"));
+    let references: Vec<&str> = by_id(&replies, 12)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|location| location["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(references, vec![main.as_str(), sibling.as_str()]);
+    let names: Vec<&str> = by_id(&replies, 13)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|symbol| symbol["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["sibling-new", "sibling"]);
+    let items = by_id(&replies, 14)["items"].as_array().unwrap();
+    assert!(items.iter().any(|item| item["label"] == "disk-only"));
+}
+
+#[test]
+fn buffers_opened_through_a_symlink_or_an_escaped_uri_replace_the_index() {
+    let install = Install::new();
+    let link = install.root.join("link");
+    std::os::unix::fs::symlink(&install.workspace, &link).unwrap();
+    fs::write(
+        install.workspace.join("plus+file.el"),
+        "(defun plus-old () 1)\n",
+    )
+    .unwrap();
+    let sibling = url::Url::from_file_path(link.join("sibling.el"))
+        .unwrap()
+        .to_string();
+    let plus = url::Url::from_file_path(link.join("plus+file.el"))
+        .unwrap()
+        .to_string()
+        .replace('+', "%2B");
+    let mut messages = initialize(&link, json!({})).to_vec();
+    messages.push(open(&sibling, SIBLING));
+    messages.push(open(&plus, "(defun plus-new () 2)\n"));
+    messages.push(request(
+        10,
+        "workspace/symbol",
+        json!({"query": "sibling-"}),
+    ));
+    messages.push(request(11, "workspace/symbol", json!({"query": "plus-"})));
+    messages.extend(finish());
+    let (_, replies) = install.session(None, &messages);
+    let names = |id| -> Vec<(String, String)> {
+        by_id(&replies, id)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|symbol| {
+                (
+                    symbol["name"].as_str().unwrap().to_owned(),
+                    symbol["location"]["uri"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(names(10), vec![("sibling-new".to_owned(), sibling.clone())]);
+    assert_eq!(names(11), vec![("plus-new".to_owned(), plus.clone())]);
+}
+
+#[test]
+fn local_declarations_do_not_hide_definitions_elsewhere() {
+    let install = Install::new();
+    let main = install.uri("main.el");
+    let text = format!(
+        "{MAIN}(declare-function sibling-new \"sibling\")\n(declare-function car \"data\")\n(defvar load-path)\n(defun main-more () (sibling-new 1) (car nil) load-path)\n"
+    );
+    let doc = json!({"uri": main});
+    let mut messages = initialize(&install.workspace, json!({})).to_vec();
+    messages.push(open(&main, &text));
+    messages.push(open(&install.uri("sibling.el"), SIBLING));
+    let call = |needle: &str| json!({"textDocument": doc, "position": at(&text, needle)});
+    messages.push(request(
+        10,
+        "textDocument/definition",
+        call("sibling-new 1"),
+    ));
+    messages.push(request(11, "textDocument/definition", call("car nil")));
+    messages.push(request(
+        12,
+        "textDocument/declaration",
+        call("sibling-new 1"),
+    ));
+    messages.push(request(13, "textDocument/definition", call("load-path)\n")));
+    messages.extend(finish());
+    let (_, replies) = install.session(Some(&install.emacs), &messages);
+    assert_eq!(by_id(&replies, 10)[0]["uri"], install.uri("sibling.el"));
+    assert!(
+        by_id(&replies, 11)[0]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("src/data.c")
+    );
+    let declaration = by_id(&replies, 12);
+    assert_eq!(declaration[0]["uri"], main);
+    assert_eq!(declaration[0]["range"]["start"]["line"], 9);
+    let variable = by_id(&replies, 13);
+    assert_eq!(variable[0]["uri"], main);
+    assert_eq!(variable[0]["range"]["start"]["line"], 11);
 }
 
 #[test]
@@ -457,84 +680,6 @@ fn require_edits_follow_the_client_capability_and_the_cache_is_reused() {
         fs::read_to_string(install.logs.join("count.txt")).unwrap(),
         "x"
     );
-}
-
-#[test]
-fn works_without_emacs_and_ignores_a_workspace_emacs() {
-    let install = Install::new();
-    let marker = install.root.join("spawned");
-    let workspace_emacs = install.workspace.join("emacs");
-    fs::write(
-        &workspace_emacs,
-        format!(
-            "#!{}\nprintf x > '{}'\n",
-            shell().display(),
-            marker.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&workspace_emacs, fs::Permissions::from_mode(0o755)).unwrap();
-    let main = install.uri("main.el");
-    let doc = json!({"uri": main});
-    let mut messages = initialize(&install.workspace, json!({})).to_vec();
-    messages.push(open(&main, MAIN));
-    messages.push(request(
-        10,
-        "textDocument/hover",
-        json!({"textDocument": doc, "position": at(MAIN, "car items")}),
-    ));
-    messages.push(request(
-        11,
-        "textDocument/definition",
-        json!({"textDocument": doc, "position": at(MAIN, "car items")}),
-    ));
-    messages.push(request(
-        12,
-        "textDocument/definition",
-        json!({"textDocument": doc, "position": at(MAIN, "disk-only items")}),
-    ));
-    messages.push(request(
-        13,
-        "textDocument/completion",
-        json!({"textDocument": doc, "position": {"line": 8, "character": 6}}),
-    ));
-    messages.push(request(
-        14,
-        "textDocument/signatureHelp",
-        json!({"textDocument": doc, "position": {"line": 8, "character": 13}}),
-    ));
-    messages.extend(finish());
-    let mut command = install.command();
-    command
-        .env("PATH", &install.workspace)
-        .args(["server", "run-server", "--debug"]);
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let mut input = child.stdin.take().unwrap();
-        for message in &messages {
-            send(&mut input, &serde_json::to_vec(message).unwrap());
-        }
-    }
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let replies = responses(&output.stdout);
-    assert!(!marker.exists());
-    let log = String::from_utf8_lossy(&output.stderr);
-    assert!(log.contains("No Emacs catalog"), "{log}");
-    assert!(by_id(&replies, 10).is_null());
-    assert!(by_id(&replies, 11).is_null());
-    assert_eq!(by_id(&replies, 12)[0]["uri"], install.uri("disk.el"));
-    let items = by_id(&replies, 13)["items"].as_array().unwrap();
-    assert!(items.iter().any(|item| item["label"] == "disk-only"));
-    let signature = by_id(&replies, 14);
-    assert_eq!(signature["signatures"][0]["label"], "(disk-only X)");
-    assert_eq!(signature["activeParameter"], 0);
-    assert!(!install.cache.exists());
 }
 
 #[test]

@@ -411,7 +411,12 @@ impl<'a> World<'a> {
         let mut documents: Vec<_> = self.documents.iter().collect();
         documents.sort_by(|a, b| a.0.cmp(b.0));
         for (uri, document) in documents {
-            open.insert(uri.as_str());
+            if let Some(path) = url::Url::parse(uri)
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
+            {
+                open.insert(fs::canonicalize(&path).unwrap_or(path));
+            }
             out.push(View {
                 uri,
                 text: &document.text,
@@ -421,7 +426,7 @@ impl<'a> World<'a> {
         }
         if let Some(workspace) = self.workspace {
             for file in workspace.files() {
-                if !open.contains(file.uri.as_str()) {
+                if !open.contains(&file.path) {
                     out.push(View {
                         uri: &file.uri,
                         text: &file.text,
@@ -615,7 +620,7 @@ impl<'a> World<'a> {
         let mut out = String::new();
         let title = info.usage.clone().unwrap_or_else(|| name.to_owned());
         let summary = match &info.origin {
-            Some(origin) => format!("{} · {origin}", info.role),
+            Some(origin) => format!("{}, {origin}", info.role),
             None => info.role.clone(),
         };
         if markdown {
@@ -765,10 +770,6 @@ impl<'a> World<'a> {
             return Value::Null;
         };
         let lines = self.lines(view.text);
-        let local = navigation::definition(uri, &lines, view.analysis, position, declaration);
-        if !local.is_null() {
-            return local;
-        }
         let Some(offset) = lines.offset(position) else {
             return Value::Null;
         };
@@ -776,12 +777,13 @@ impl<'a> World<'a> {
             return Value::Null;
         };
         if target.binder.is_some() || target.role == Role::Quoted {
-            return Value::Null;
+            return navigation::definition(uri, &lines, view.analysis, position, declaration);
         }
-        let mut locations = Vec::new();
-        for wanted in [declaration, !declaration] {
-            for other in self.views() {
-                if other.uri == view.uri {
+        let views = self.views();
+        let collect = |wanted: bool, here: bool| -> Vec<Value> {
+            let mut out = Vec::new();
+            for other in &views {
+                if (other.uri == view.uri) != here {
                     continue;
                 }
                 let other_lines = self.lines(other.text);
@@ -790,19 +792,31 @@ impl<'a> World<'a> {
                         && definition.space == target.space
                         && definition.declaration == wanted
                     {
-                        locations.push(json!({
+                        out.push(json!({
                             "uri": other.uri,
                             "range": other_lines.range(definition.selection.0, definition.selection.1),
                         }));
                     }
                 }
             }
-            if !locations.is_empty() {
-                return Value::Array(locations);
+            out
+        };
+        let mut fallback = Value::Null;
+        for wanted in [declaration, !declaration] {
+            for here in [true, false] {
+                let found = collect(wanted, here);
+                if !found.is_empty() {
+                    return Value::Array(found);
+                }
+            }
+            if !wanted && let Some(found) = self.emacs_location(&target.name, target.space) {
+                if found.as_array().is_some_and(|list| !list.is_empty()) {
+                    return found;
+                }
+                fallback = found;
             }
         }
-        self.emacs_location(&target.name, target.space)
-            .unwrap_or(Value::Null)
+        fallback
     }
 
     pub fn references(&self, uri: &str, position: Position, include: bool) -> Value {
