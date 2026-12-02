@@ -339,20 +339,20 @@ The Nix release build was measured over stdio on x86_64 Linux with an Intel Core
 
 | Measurement | Statistic | Time | Target | Result |
 | --- | --- | ---: | ---: | --- |
-| Cached initialize | Median | 1.684 ms | &lt; 30 ms | Met |
+| Cached initialize | Median | 1.7 ms | &lt; 30 ms | Met |
 | Cold catalog build | Single run | 1,383 ms | &lt; 2,000 ms | Met |
-| Edit to static diagnostics | p95 | 4.876 ms | &lt; 5 ms | Met |
-| Completion (idle) | p95 | 0.661 ms | &lt; 10 ms | Met |
-| Hover (idle) | p95 | 0.306 ms | &lt; 10 ms | Met |
-| Definition (idle) | p95 | 0.341 ms | &lt; 10 ms | Met |
+| Edit to static diagnostics | p95 | 4.9 ms | &lt; 5 ms | Met |
+| Completion (idle) | p95 | 0.7 ms | &lt; 10 ms | Met |
+| Hover (idle) | p95 | 0.3 ms | &lt; 10 ms | Met |
+| Definition (idle) | p95 | 0.3 ms | &lt; 10 ms | Met |
 | Semantic tokens (idle) | p95 | 4.3 ms | &lt; 10 ms | Met |
-| Completion (during compile) | p95 | 0.837 ms | &lt; 25 ms | Met |
-| Hover (during compile) | p95 | 0.343 ms | &lt; 25 ms | Met |
-| Definition (during compile) | p95 | 0.365 ms | &lt; 25 ms | Met |
-| Semantic tokens (during compile) | p95 | 4.812 ms | &lt; 25 ms | Met |
-| Trusted save to byte-compile diagnostics | p95 | 336.211 ms | &lt; 400 ms | Met |
+| Completion (during compile) | p95 | 0.8 ms | &lt; 25 ms | Met |
+| Hover (during compile) | p95 | 0.3 ms | &lt; 25 ms | Met |
+| Definition (during compile) | p95 | 0.4 ms | &lt; 25 ms | Met |
+| Semantic tokens (during compile) | p95 | 4.8 ms | &lt; 25 ms | Met |
+| Trusted save to byte-compile diagnostics | p95 | 336.2 ms | &lt; 400 ms | Met |
 
-![Latency relative to each target. All 12 measurements met their targets.](docs/assets/slo.svg)
+![Measured response times across 12 benchmarks in two panels (Rust core 0-6 ms and batch Emacs 0-2,000 ms). All 12 measurements met their targets.](docs/assets/slo.svg)
 
 To repeat the benchmark with the built package, use `nix develop --command python3 tests/slo_bench.py --binary result/bin/elsmith`. The raw samples and targets are written to `test-out/slo.json`.
 

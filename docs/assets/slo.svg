@@ -1,51 +1,81 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 482" role="img" aria-labelledby="title desc">
-  <title id="title">Elsmith latency relative to its targets</title>
-  <desc id="desc">Horizontal bars show the share of each latency budget used. All 12 measurements met their targets.</desc>
-  <rect width="840" height="482" rx="10" fill="#f8fafc"/>
-  <g font-family="system-ui, sans-serif" fill="#172638">
-    <text x="22" y="34" font-size="22" font-weight="700">Latency as a share of each target</text>
-    <text x="22" y="57" font-size="14">Lower is faster. The dashed line marks the target.</text>
-    <path d="M327 87V439" stroke="#d8e0e8"/>
-    <text x="327" y="460" text-anchor="middle" font-size="12">0%</text>
-    <path d="M527 87V439" stroke="#d8e0e8"/>
-    <text x="527" y="460" text-anchor="middle" font-size="12">50%</text>
-    <path d="M727 87V439" stroke="#64748b" stroke-dasharray="4 3"/>
-    <text x="727" y="460" text-anchor="middle" font-size="12">100%</text>
-    <text x="22" y="107" font-size="14">Cached initialize</text>
-    <rect x="327" y="93" width="22.45" height="18" rx="2" fill="#185d87"/>
-    <text x="355.45" y="107" font-size="12">1.684 ms</text>
-    <text x="22" y="136" font-size="14">Cold catalog build</text>
-    <rect x="327" y="122" width="276.60" height="18" rx="2" fill="#185d87"/>
-    <text x="609.60" y="136" font-size="12">1,383 ms</text>
-    <text x="22" y="165" font-size="14">Edit to static diagnostics</text>
-    <rect x="327" y="151" width="390.08" height="18" rx="2" fill="#185d87"/>
-    <text x="723.08" y="165" font-size="12">4.876 ms</text>
-    <text x="22" y="194" font-size="14">Completion (idle)</text>
-    <rect x="327" y="180" width="26.44" height="18" rx="2" fill="#185d87"/>
-    <text x="359.44" y="194" font-size="12">0.661 ms</text>
-    <text x="22" y="223" font-size="14">Hover (idle)</text>
-    <rect x="327" y="209" width="12.24" height="18" rx="2" fill="#185d87"/>
-    <text x="345.24" y="223" font-size="12">0.306 ms</text>
-    <text x="22" y="252" font-size="14">Definition (idle)</text>
-    <rect x="327" y="238" width="13.64" height="18" rx="2" fill="#185d87"/>
-    <text x="346.64" y="252" font-size="12">0.341 ms</text>
-    <text x="22" y="281" font-size="14">Semantic tokens (idle)</text>
-    <rect x="327" y="267" width="172.00" height="18" rx="2" fill="#185d87"/>
-    <text x="505.00" y="281" font-size="12">4.3 ms</text>
-    <text x="22" y="310" font-size="14">Completion (during compile)</text>
-    <rect x="327" y="296" width="13.39" height="18" rx="2" fill="#185d87"/>
-    <text x="346.39" y="310" font-size="12">0.837 ms</text>
-    <text x="22" y="339" font-size="14">Hover (during compile)</text>
-    <rect x="327" y="325" width="5.49" height="18" rx="2" fill="#185d87"/>
-    <text x="338.49" y="339" font-size="12">0.343 ms</text>
-    <text x="22" y="368" font-size="14">Definition (during compile)</text>
-    <rect x="327" y="354" width="5.84" height="18" rx="2" fill="#185d87"/>
-    <text x="338.84" y="368" font-size="12">0.365 ms</text>
-    <text x="22" y="397" font-size="14">Semantic tokens (during compile)</text>
-    <rect x="327" y="383" width="76.99" height="18" rx="2" fill="#185d87"/>
-    <text x="409.99" y="397" font-size="12">4.812 ms</text>
-    <text x="22" y="426" font-size="14">Trusted save to byte-compile</text>
-    <rect x="327" y="412" width="336.21" height="18" rx="2" fill="#185d87"/>
-    <text x="669.21" y="426" font-size="12">336.211 ms</text>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="824" viewBox="0 0 1100 824" role="img" aria-labelledby="title desc" font-family="system-ui, -apple-system, 'Noto Sans', sans-serif">
+  <title id="title">Elsmith measured response times</title>
+  <desc id="desc">Measured response times across 12 benchmarks in two millisecond-scaled panels: Rust core operations (0 to 6 ms) and batch Emacs operations (0 to 2,000 ms). All 12 measurements met their targets.</desc>
+  <style>
+    .heading { font-size: 24px; font-weight: 700; fill: #f4f4f5; }
+    .section { font-size: 18px; font-weight: 700; fill: #f4f4f5; }
+    .node { font-size: 16px; font-weight: 500; fill: #e2e8f0; }
+    .description { font-size: 15px; font-weight: 400; fill: #cbd5e1; }
+    .val { font-size: 15px; font-weight: 500; fill: #f1f5f9; }
+  </style>
+  <rect x="0" y="0" width="1100" height="824" rx="16" fill="#181818"/>
+  <text x="36" y="46" class="heading">Measured response times (lower is faster)</text>
+  <rect x="36" y="68" width="16" height="16" rx="3" fill="#60a5fa"/><text x="60" y="82" class="description">Startup</text>
+  <rect x="148" y="68" width="16" height="16" rx="3" fill="#38bdf8"/><text x="172" y="82" class="description">Rust core (idle)</text>
+  <rect x="318" y="68" width="16" height="16" rx="3" fill="#2dd4bf"/><text x="342" y="82" class="description">Rust core (during compile)</text>
+  <rect x="572" y="68" width="16" height="16" rx="3" fill="#fbbf24"/><text x="596" y="82" class="description">Batch Emacs</text>
+  <rect x="24" y="108" width="1052" height="492" rx="12" fill="#202020" stroke="#2f3336" stroke-width="1"/>
+  <text x="44" y="140" class="section">Rust core operations (0–6 ms)</text>
+  <line x1="360.0" y1="156" x2="360.0" y2="562" stroke="#475569" stroke-width="1"/>
+  <text x="360.0" y="584" text-anchor="middle" class="description">0 ms</text>
+  <line x1="470.0" y1="156" x2="470.0" y2="562" stroke="#2f3540" stroke-width="1"/>
+  <text x="470.0" y="584" text-anchor="middle" class="description">1 ms</text>
+  <line x1="580.0" y1="156" x2="580.0" y2="562" stroke="#2f3540" stroke-width="1"/>
+  <text x="580.0" y="584" text-anchor="middle" class="description">2 ms</text>
+  <line x1="690.0" y1="156" x2="690.0" y2="562" stroke="#2f3540" stroke-width="1"/>
+  <text x="690.0" y="584" text-anchor="middle" class="description">3 ms</text>
+  <line x1="800.0" y1="156" x2="800.0" y2="562" stroke="#2f3540" stroke-width="1"/>
+  <text x="800.0" y="584" text-anchor="middle" class="description">4 ms</text>
+  <line x1="910.0" y1="156" x2="910.0" y2="562" stroke="#2f3540" stroke-width="1"/>
+  <text x="910.0" y="584" text-anchor="middle" class="description">5 ms</text>
+  <line x1="1020.0" y1="156" x2="1020.0" y2="562" stroke="#2f3540" stroke-width="1"/>
+  <text x="1020.0" y="584" text-anchor="middle" class="description">6 ms</text>
+  <rect x="360" y="164" width="187.0" height="22" rx="4" fill="#60a5fa"/>
+  <text x="344" y="181" text-anchor="end" class="node">Cached initialize (median)</text>
+  <text x="557.0" y="181" class="val" font-family="monospace">1.7 ms</text>
+  <rect x="360" y="204" width="539.0" height="22" rx="4" fill="#38bdf8"/>
+  <text x="344" y="221" text-anchor="end" class="node">Edit to static diagnostics (p95)</text>
+  <text x="909.0" y="221" class="val" font-family="monospace">4.9 ms</text>
+  <rect x="360" y="244" width="77.0" height="22" rx="4" fill="#38bdf8"/>
+  <text x="344" y="261" text-anchor="end" class="node">Completion (idle, p95)</text>
+  <text x="447.0" y="261" class="val" font-family="monospace">0.7 ms</text>
+  <rect x="360" y="284" width="33.0" height="22" rx="4" fill="#38bdf8"/>
+  <text x="344" y="301" text-anchor="end" class="node">Hover (idle, p95)</text>
+  <text x="403.0" y="301" class="val" font-family="monospace">0.3 ms</text>
+  <rect x="360" y="324" width="33.0" height="22" rx="4" fill="#38bdf8"/>
+  <text x="344" y="341" text-anchor="end" class="node">Definition (idle, p95)</text>
+  <text x="403.0" y="341" class="val" font-family="monospace">0.3 ms</text>
+  <rect x="360" y="364" width="473.0" height="22" rx="4" fill="#38bdf8"/>
+  <text x="344" y="381" text-anchor="end" class="node">Semantic tokens (idle, p95)</text>
+  <text x="843.0" y="381" class="val" font-family="monospace">4.3 ms</text>
+  <rect x="360" y="404" width="88.0" height="22" rx="4" fill="#2dd4bf"/>
+  <text x="344" y="421" text-anchor="end" class="node">Completion (during compile, p95)</text>
+  <text x="458.0" y="421" class="val" font-family="monospace">0.8 ms</text>
+  <rect x="360" y="444" width="33.0" height="22" rx="4" fill="#2dd4bf"/>
+  <text x="344" y="461" text-anchor="end" class="node">Hover (during compile, p95)</text>
+  <text x="403.0" y="461" class="val" font-family="monospace">0.3 ms</text>
+  <rect x="360" y="484" width="44.0" height="22" rx="4" fill="#2dd4bf"/>
+  <text x="344" y="501" text-anchor="end" class="node">Definition (during compile, p95)</text>
+  <text x="414.0" y="501" class="val" font-family="monospace">0.4 ms</text>
+  <rect x="360" y="524" width="528.0" height="22" rx="4" fill="#2dd4bf"/>
+  <text x="344" y="541" text-anchor="end" class="node">Semantic tokens (during compile, p95)</text>
+  <text x="898.0" y="541" class="val" font-family="monospace">4.8 ms</text>
+  <rect x="24" y="620" width="1052" height="172" rx="12" fill="#202020" stroke="#2f3336" stroke-width="1"/>
+  <text x="44" y="652" class="section">Batch Emacs operations (0–2,000 ms)</text>
+  <line x1="360.0" y1="668" x2="360.0" y2="754" stroke="#475569" stroke-width="1"/>
+  <text x="360.0" y="776" text-anchor="middle" class="description">0 ms</text>
+  <line x1="525.0" y1="668" x2="525.0" y2="754" stroke="#2f3540" stroke-width="1"/>
+  <text x="525.0" y="776" text-anchor="middle" class="description">500 ms</text>
+  <line x1="690.0" y1="668" x2="690.0" y2="754" stroke="#2f3540" stroke-width="1"/>
+  <text x="690.0" y="776" text-anchor="middle" class="description">1,000 ms</text>
+  <line x1="855.0" y1="668" x2="855.0" y2="754" stroke="#2f3540" stroke-width="1"/>
+  <text x="855.0" y="776" text-anchor="middle" class="description">1,500 ms</text>
+  <line x1="1020.0" y1="668" x2="1020.0" y2="754" stroke="#2f3540" stroke-width="1"/>
+  <text x="1020.0" y="776" text-anchor="middle" class="description">2,000 ms</text>
+  <rect x="360" y="676" width="110.9" height="22" rx="4" fill="#fbbf24"/>
+  <text x="344" y="693" text-anchor="end" class="node">Trusted save to byte-compile (p95)</text>
+  <text x="480.9" y="693" class="val" font-family="monospace">336.2 ms</text>
+  <rect x="360" y="716" width="456.4" height="22" rx="4" fill="#fbbf24"/>
+  <text x="344" y="733" text-anchor="end" class="node">Cold catalog build (single run)</text>
+  <text x="826.4" y="733" class="val" font-family="monospace">1,383 ms</text>
 </svg>
