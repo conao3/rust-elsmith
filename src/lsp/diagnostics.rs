@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 type Response = Result<Value, (i32, &'static str)>;
 
 const CHANGED: (i32, &str) = (-32801, "The diagnostic snapshot has changed");
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(100);
 
 struct DocumentReport {
     open_epoch: u64,
@@ -634,6 +635,15 @@ impl Server<'_> {
         cancel
     }
 
+    pub(super) fn oracle_pending(&self) -> bool {
+        self.diagnostics.running.is_some()
+            || self
+                .diagnostics
+                .saved
+                .values()
+                .any(|saved| saved.elapsed() < SAVE_DEBOUNCE)
+    }
+
     pub(super) fn poll_oracle(&mut self) {
         if let Some(running) = &mut self.diagnostics.running {
             let result = match running.job.poll() {
@@ -703,7 +713,7 @@ impl Server<'_> {
             .diagnostics
             .saved
             .iter()
-            .filter(|(_, saved)| saved.elapsed() >= Duration::from_millis(100))
+            .filter(|(_, saved)| saved.elapsed() >= SAVE_DEBOUNCE)
             .map(|(uri, _)| uri.clone())
             .collect();
         for uri in uris {

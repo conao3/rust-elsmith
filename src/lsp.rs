@@ -854,8 +854,9 @@ pub fn run(
         }
     });
     let mut server = Server::new(log, options);
-    let interval = Duration::from_millis(50);
-    let mut next_tick = Instant::now() + interval;
+    let idle_interval = Duration::from_millis(50);
+    let oracle_interval = Duration::from_millis(10);
+    let mut next_tick = Instant::now() + idle_interval;
     loop {
         match receiver.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
             Ok(frame) => {
@@ -878,6 +879,11 @@ pub fn run(
         }
         if Instant::now() >= next_tick {
             server.tick();
+            let interval = if server.oracle_pending() {
+                oracle_interval
+            } else {
+                idle_interval
+            };
             next_tick = Instant::now() + interval;
         }
         for message in server.outbox.drain(..) {
