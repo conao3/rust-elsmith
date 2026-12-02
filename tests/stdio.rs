@@ -233,3 +233,102 @@ fn file_check_and_trust_use_pascal_case_and_cli_exit_codes() {
         json!({"Roots":[]})
     );
 }
+
+#[test]
+fn navigates_within_a_file_over_stdio() {
+    let temp = tempfile::tempdir().unwrap();
+    let uri = "file:///tmp/nav.el";
+    let text = ";;; nav.el --- Navigation -*- lexical-binding: t -*-\r\n;;; Code:\r\n(defun nav-emoji (😀 x) \"Doc 日本.\" (list 😀 x))\r\n(nav-emoji 1 2)\r\n";
+    let at = |line: u32, character: u32| json!({"line": line, "character": character});
+    let doc = json!({"uri": uri});
+    let request = |id: u32, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+    let output = session(
+        temp.path(),
+        &[
+            request(1, "initialize", json!({"capabilities":{}})),
+            json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+            json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"emacs-lisp","version":1,"text":text}}}),
+            request(
+                2,
+                "textDocument/definition",
+                json!({"textDocument":doc,"position":at(3, 4)}),
+            ),
+            request(
+                3,
+                "textDocument/references",
+                json!({"textDocument":doc,"position":at(2, 18),"context":{"includeDeclaration":true}}),
+            ),
+            request(
+                4,
+                "textDocument/documentHighlight",
+                json!({"textDocument":doc,"position":at(2, 40)}),
+            ),
+            request(
+                5,
+                "textDocument/documentSymbol",
+                json!({"textDocument":doc}),
+            ),
+            request(6, "textDocument/foldingRange", json!({"textDocument":doc})),
+            request(
+                7,
+                "textDocument/selectionRange",
+                json!({"textDocument":doc,"positions":[at(2, 43)]}),
+            ),
+            request(
+                8,
+                "textDocument/declaration",
+                json!({"textDocument":doc,"position":at(3, 4)}),
+            ),
+            request(9, "shutdown", Value::Null),
+            json!({"jsonrpc":"2.0","method":"exit"}),
+        ],
+        false,
+    );
+    let messages = responses(&output.stdout);
+    let capabilities = &messages[0]["result"]["capabilities"];
+    for provider in [
+        "documentSymbolProvider",
+        "definitionProvider",
+        "declarationProvider",
+        "referencesProvider",
+        "documentHighlightProvider",
+        "foldingRangeProvider",
+        "selectionRangeProvider",
+    ] {
+        assert_eq!(capabilities[provider], true, "{provider}");
+    }
+    let range =
+        |line: u32, start: u32, end: u32| json!({"start": at(line, start), "end": at(line, end)});
+    assert_eq!(
+        messages[1]["result"],
+        json!([{"uri": uri, "range": range(2, 7, 16)}])
+    );
+    assert_eq!(
+        messages[2]["result"],
+        json!([{"uri": uri, "range": range(2, 18, 20)}, {"uri": uri, "range": range(2, 40, 42)}])
+    );
+    assert_eq!(
+        messages[3]["result"],
+        json!([{"range": range(2, 18, 20), "kind": 3}, {"range": range(2, 40, 42), "kind": 2}])
+    );
+    assert_eq!(messages[4]["result"][0]["name"], "Code:");
+    assert_eq!(messages[4]["result"][0]["children"][0]["name"], "nav-emoji");
+    assert_eq!(
+        messages[4]["result"][0]["children"][0]["selectionRange"],
+        range(2, 7, 16)
+    );
+    assert!(
+        messages[5]["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|fold| fold["kind"] == "region")
+    );
+    assert_eq!(messages[6]["result"][0]["range"], range(2, 43, 44));
+    assert_eq!(
+        messages[6]["result"][0]["parent"]["range"],
+        range(2, 34, 45)
+    );
+    assert_eq!(messages[7]["result"], messages[1]["result"]);
+    assert_eq!(messages[8]["result"], Value::Null);
+}

@@ -1,10 +1,11 @@
 # Development
 
-Elsmith is an Emacs Lisp language server. The M0 executable synchronizes text over stdio, inspects lexical-binding headers and manages the user trust list.
+Elsmith is an Emacs Lisp language server. The M1 executable synchronizes text over stdio, parses it into a lossless syntax tree, resolves Lisp-2 symbol identities and answers same-file navigation requests. It also reads the `lexical-binding` cookie and manages the user trust list.
 
 - Use English for code, tests, commit messages and documentation.
 - Keep pure protocol and editing rules in Lean and call the generated Rust functions from the server.
-- Keep JSON, stdio framing, document storage, the atomic response claim and filesystem operations in Rust.
+- Keep JSON, stdio framing, document storage, the syntax tree, the macro recognizer, the atomic response claim and filesystem operations in Rust.
+- Keep the parser faithful to `read0` in Emacs 31.1 `src/lread.c`. `make corpus` must report zero error nodes and zero form-count mismatches against Emacs `read`.
 - Stage `lean/` and `.leanfran/cache/` with any source change to a `lean!` block.
 - Add a useful theorem and a leanassay test in the same change as a new Rust-called generated function.
 - Preserve the user allowlist as the sole authority for workspace trust.
@@ -17,11 +18,15 @@ Elsmith is an Emacs Lisp language server. The M0 executable synchronizes text ov
 
 `src/capabilities.rs` proves that negotiation picks the first supported client preference, skips unknown encodings and defaults to UTF-16. The edit permission requires the declared property. The file-watcher and server progress declarations affect their associated permissions independently of the encoding and edit permission.
 
+`src/elisp_header.rs` models `lisp_file_lexical_cookie` of Emacs 31.1 character by character. The proofs show that the tail-recursive scanner agrees with the structural one, that text after the scan extent never changes the result, and that a first line without a comment yields no cookie. A shebang line is skipped, and a trailing `Local Variables:` block never yields a cookie. `emacs_differential` checks every fixture in `tests/fixtures/lexical/`, whose expected values come from Emacs 31.1 through `make lexical-oracle`. Rust passes a prefix that ends at a line break and uses the extent theorem to fall back to the whole text when the scan reaches the end of the prefix.
+
+`src/scope_rule.rs` proves that value and function bindings never shadow each other, that the innermost binding of the same namespace wins, and that function bindings are lexical. A value binding is dynamic in a file without lexical binding and under a global or enclosing `defvar` declaration. A declaration made after the binding does not change it. `can_local_rename_iff` states that a rename is accepted exactly when no site resolves to a dynamic binding and every site keeps its resolution. The analysis in `src/analysis.rs` resolves every value and function occurrence through `resolve_symbol`, and `can_rename_local` collects the sites for `can_local_rename`.
+
 The position and replacement proofs adapt the structural models from [lsp-touchstone](https://github.com/conao3/rust-lsp-touchstone), distributed under Apache-2.0.
 
 ## Mutation audit
 
-`audit/Audit/` runs `#assay` for every generated function called by Rust. The audit uses Lean 4.35.0 and the locked leanassay revision. `lake -d audit build --wfail` treats audit warnings as failures. Equivalent mutants are based on the inputs tested.
+`audit/Audit/` runs `#assay` for every generated function called by Rust and for the helpers of the cookie scanner and the rename check. The audit uses Lean 4.35.0 and the locked leanassay revision. `lake -d audit build --wfail` treats audit warnings as failures. Equivalent mutants are based on the inputs tested.
 
 | Function | Mutants | Killed | Holes | Equivalent | Untyped |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -32,13 +37,26 @@ The position and replacement proofs adapt the structural models from [lsp-touchs
 | `requestAllowed` | 3 | 3 | 0 | 0 | 0 |
 | `completeOrCancel` | 6 | 6 | 0 | 0 | 0 |
 | `negotiateSession` | 1 | 1 | 0 | 0 | 0 |
+| `parseLexicalCookie` | 1 | 1 | 0 | 0 | 0 |
+| `scanLoop` | 13 | 10 | 0 | 0 | 3 |
+| `feed` | 90 | 61 | 0 | 1 | 28 |
+| `readName` | 9 | 9 | 0 | 0 | 0 |
+| `readValue` | 14 | 13 | 0 | 0 | 1 |
+| `verdict` | 9 | 9 | 0 | 0 | 0 |
+| `resolveSymbol` | 16 | 13 | 0 | 0 | 3 |
+| `canLocalRename` | 5 | 5 | 0 | 0 | 0 |
+| `declaredSpecial` | 11 | 8 | 0 | 0 | 3 |
+| `renameSite` | 3 | 3 | 0 | 0 | 0 |
+| `keepsResolution` | 7 | 7 | 0 | 0 | 0 |
 
 Every function has zero untested and zero timed-out mutants. Untyped mutants are reported by leanassay as stillborn.
 
 ## Verification
 
 - `nix fmt -- --ci` checks formatting.
-- `nix develop --command make check` runs format, lint, Lean proofs, generated-file checks and Rust tests.
+- `nix develop --command make check` runs format, lint, Lean proofs, generated-file checks and Rust tests. The tests include the Emacs 31.1 `lisp/` corpus, so run them in the devShell.
+- `nix develop --command make corpus` prints the corpus statistics: lossless files, error nodes, form-count mismatches against Emacs `read`, incremental edits and analysis counts.
+- `nix develop --command make lexical-oracle` regenerates the expected cookies of `tests/fixtures/lexical/` with Emacs.
 - `nix develop --command make audit` checks proof coverage against mutations.
 - `nix develop --command make check-protocol` scores the strict-client and proxy sessions.
 - `nix build` builds the packaged CLI. `./result/bin/elsmith --version` checks the result.

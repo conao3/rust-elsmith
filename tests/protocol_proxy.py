@@ -51,6 +51,77 @@ def edit(start_line, start_col, end_line, end_col, text):
     }
 
 
+def at(line, character):
+    return {"line": line, "character": character}
+
+
+def span(line, start, end):
+    return {"start": at(line, start), "end": at(line, end)}
+
+
+def navigate(proc, uri):
+    navigation = Path("tests/fixtures/navigation.el").resolve()
+    nav_uri = navigation.as_uri()
+    doc = {"uri": nav_uri}
+    send(
+        proc,
+        event(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": nav_uri,
+                    "languageId": "emacs-lisp",
+                    "version": 1,
+                    "text": navigation.read_text().replace("\n", "\r\n"),
+                },
+            },
+        ),
+    )
+    requests = [
+        ("textDocument/definition", {"position": at(11, 3)}),
+        (
+            "textDocument/references",
+            {"position": at(4, 10), "context": {"includeDeclaration": True}},
+        ),
+        ("textDocument/documentHighlight", {"position": at(8, 9)}),
+        ("textDocument/documentHighlight", {"position": at(9, 13)}),
+        ("textDocument/definition", {"position": at(9, 28)}),
+        ("textDocument/documentSymbol", {}),
+        ("textDocument/foldingRange", {}),
+        ("textDocument/selectionRange", {"positions": [at(9, 23)]}),
+    ]
+    results = []
+    for offset, (method, params) in enumerate(requests):
+        send(proc, event(method, {"textDocument": doc, **params}, 10 + offset))
+        reply = receive(proc)
+        assert reply["id"] == 10 + offset and "result" in reply, reply
+        results.append(reply["result"])
+    location = lambda *args: {"uri": nav_uri, "range": span(*args)}
+    assert results[0] == [location(6, 7, 23)], results[0]
+    assert results[1] == [location(4, 8, 24), location(9, 31, 47)], results[1]
+    assert results[2] == [
+        {"range": span(8, 9, 10), "kind": 3},
+        {"range": span(9, 10, 11), "kind": 2},
+    ], results[2]
+    assert results[3] == [
+        {"range": span(9, 13, 14), "kind": 2},
+        {"range": span(9, 18, 19), "kind": 2},
+        {"range": span(9, 21, 22), "kind": 1},
+    ], results[3]
+    assert results[4] == [location(6, 30, 32)], results[4]
+    code = results[5][0]
+    assert code["name"] == "Code:", results[5]
+    assert [child["name"] for child in code["children"]] == [
+        "navigation-count",
+        "navigation-greet",
+        "navigation",
+    ], code
+    assert {"startLine": 6, "endLine": 9} in results[6], results[6]
+    assert results[7][0]["range"] == span(9, 23, 27), results[7]
+    assert results[7][0]["parent"]["range"] == span(9, 4, 48), results[7]
+    send(proc, event("textDocument/didClose", {"textDocument": doc}))
+
+
 def main():
     with tempfile.TemporaryDirectory() as directory:
         log = Path(directory, "server.log")
@@ -142,6 +213,7 @@ def main():
                 send(
                     proc, event("textDocument/didClose", {"textDocument": {"uri": uri}})
                 )
+                navigate(proc, uri)
                 send(proc, event("shutdown", request_id=2))
                 assert receive(proc) == {"jsonrpc": "2.0", "id": 2, "result": None}
                 send(proc, event("exit"))

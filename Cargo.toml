@@ -17,3 +17,6 @@ url = "2"
 
 [build-dependencies]
 leanfran-build = "=0.15.0"
+
+[dev-dependencies]
+flate2 = "1"

@@ -22,9 +22,17 @@
 
 # Elsmith
 
-Milestone M0 implements the LSP session lifecycle and document synchronization over stdio. It handles full and incremental edits in UTF-8, UTF-16 and UTF-32. The file checker reads the `lexical-binding` header and reports line and byte counts. Emacs evaluation, diagnostics, completion and navigation belong to later milestones.
+Elsmith implements milestone M1. It parses Emacs Lisp into a lossless syntax tree and analyzes Lisp-2 scopes. It answers same-file navigation requests over stdio:
 
-The Rust executable runs with no Emacs or Lean installation. The position, replacement, lifecycle and capability rules are proved in Lean and compiled into the executable with [leanfran](https://github.com/conao3/lean-leanfran). Verification also relies on the code generator, Rust's framing and JSON adapters, the atomic response claim, and filesystem canonicalization. Tests cover those integration points, including Unicode document edits and live sessions with [lsp-touchstone](https://github.com/conao3/rust-lsp-touchstone).
+- `textDocument/documentSymbol` lists definitions under their `;;;` section headings.
+- `textDocument/definition` and `textDocument/declaration` jump to local binders, definitions, `declare-function`, `autoload` and value-less `defvar` declarations.
+- `textDocument/references` and `textDocument/documentHighlight` follow one symbol identity. A local value binding, a function and quoted data with the same spelling remain distinct.
+- `textDocument/foldingRange` folds S-expressions, comment blocks and `;;;` sections.
+- `textDocument/selectionRange` expands from a token through each enclosing form.
+
+The parser reads the full Emacs reader syntax, recovers from broken input and preserves every byte of the source. It re-parses edits incrementally and stops at the first unchanged top-level form. Emacs evaluation, diagnostics, completion and cross-file navigation belong to later milestones.
+
+The Rust executable runs with no Emacs or Lean installation. Lean proves the rules for positions, replacements, the lifecycle, capabilities, the `lexical-binding` cookie and symbol resolution. [leanfran](https://github.com/conao3/lean-leanfran) compiles these rules into the executable. Verification also relies on the code generator, Rust's parser, framing and JSON adapters, the atomic response claim, and filesystem canonicalization. Tests cover those integration points. They parse the Emacs 31.1 `lisp/` tree, apply random edits and run live sessions with [lsp-touchstone](https://github.com/conao3/rust-lsp-touchstone).
 
 ## Install and run
 
@@ -51,7 +59,7 @@ elsmith trust remove-root --path DIR
 
 Use `--output json|text|table` for CLI reports. JSON is the default. `--debug` logs to stderr when no server log file is selected. `--version` prints the version, and a trailing `help` shows command help. M0 accepts `--emacs` for later milestones and runs with zero external processes.
 
-`check-file` reports `File`, `LexicalBinding`, `Lines`, `Bytes` and `Diagnostics`. The checker examines the first line, or the second line after a shebang. The value of `LexicalBinding` is `true` for `t`, `false` for `nil` and `null` when unspecified or unrecognized. M0 returns an empty diagnostics array.
+`check-file` reports `File`, `LexicalBinding`, `Lines`, `Bytes` and `Diagnostics`. `LexicalBinding` follows the cookie scanner of Emacs 31.1 `load`. The cookie must sit in a comment on the first line, or on the second line after a shebang. `nil` gives `false`, any other value gives `true`, and a missing cookie gives `null`. A `Local Variables:` block at the end of the file is ignored. M1 returns an empty diagnostics array.
 
 CLI exit codes are 0 for success, 252 for usage errors, 254 for rejected input, and 255 for other failures. The stdio process returns 0 on `exit` after `shutdown` and 1 on an early `exit` or EOF.
 
@@ -74,4 +82,4 @@ nix develop --command make check-protocol
 nix build
 ```
 
-`make check` runs formatting, Clippy, Lean proof checking and Rust tests. Stage the generated `lean/` and `.leanfran/cache/` files before this check. `make audit` checks for gaps in the theorems with leanassay. `make check-protocol` records a strict-client session and a proxy session in `test-out/`. Both reports must have zero errors and zero warnings.
+`make check` runs formatting, Clippy, Lean proof checking and Rust tests. Stage the generated `lean/` and `.leanfran/cache/` files before this check. The tests parse every `.el` and `.el.gz` file of the devShell Emacs, so the check requires Emacs. `make corpus` prints the corpus statistics. `make audit` checks for gaps in the theorems with leanassay. `make check-protocol` records a strict-client session and a proxy session in `test-out/`. Both reports must have zero errors and zero warnings.

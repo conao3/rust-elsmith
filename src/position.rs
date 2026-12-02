@@ -392,7 +392,7 @@ fn scalar_index(text: &str, encoding: Encoding, position: Position) -> Option<us
     }
 }
 
-fn line_ranges(text: &str) -> impl Iterator<Item = (usize, usize)> {
+pub(crate) fn line_ranges(text: &str) -> impl Iterator<Item = (usize, usize)> {
     let mut separators = text.match_indices(['\r', '\n']).peekable();
     let mut start = Some(0);
     std::iter::from_fn(move || {
@@ -410,30 +410,60 @@ fn line_ranges(text: &str) -> impl Iterator<Item = (usize, usize)> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub start: usize,
+    pub old_end: usize,
+    pub new_end: usize,
+}
+
+fn byte_index(text: &str, scalars: usize) -> usize {
+    text.char_indices()
+        .nth(scalars)
+        .map_or(text.len(), |(index, _)| index)
+}
+
+pub fn apply_content_change(
+    text: &str,
+    encoding: Encoding,
+    change: ContentChange,
+) -> Option<(String, Edit)> {
+    let ContentChange {
+        range,
+        text: insert,
+    } = change;
+    let Some(range) = range else {
+        let edit = Edit {
+            start: 0,
+            old_end: text.len(),
+            new_end: insert.len(),
+        };
+        return Some((insert, edit));
+    };
+    let start = scalar_index(text, encoding, range.start)?;
+    let end = scalar_index(text, encoding, range.end)?;
+    if start > end
+        || (range.start.line, range.start.character) > (range.end.line, range.end.character)
+    {
+        return None;
+    }
+    let start_byte = byte_index(text, start);
+    let edit = Edit {
+        start: start_byte,
+        old_end: byte_index(text, end),
+        new_end: start_byte + insert.len(),
+    };
+    let replaced = proved::replace_range(text, (start as u64).into(), (end as u64).into(), &insert);
+    Some((replaced, edit))
+}
+
 pub fn apply_content_changes(
     mut text: String,
     encoding: Encoding,
     changes: Vec<ContentChange>,
 ) -> Option<String> {
-    for ContentChange {
-        range,
-        text: insert,
-    } in changes
-    {
-        text = match range {
-            Some(range) => {
-                let start = scalar_index(&text, encoding, range.start)?;
-                let end = scalar_index(&text, encoding, range.end)?;
-                if start > end
-                    || (range.start.line, range.start.character)
-                        > (range.end.line, range.end.character)
-                {
-                    return None;
-                }
-                proved::replace_range(&text, (start as u64).into(), (end as u64).into(), &insert)
-            }
-            None => insert,
-        };
+    for change in changes {
+        text = apply_content_change(&text, encoding, change)?.0;
     }
     Some(text)
 }

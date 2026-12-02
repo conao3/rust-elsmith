@@ -9,6 +9,8 @@ use crate::capabilities::{self, Session};
 use crate::document::Documents;
 use crate::framing;
 use crate::lifecycle::{Event, Phase, Reply, Request, request_allowed, transition};
+use crate::navigation::{self, Lines};
+use crate::position::Position;
 use crate::trust::{self, Trust};
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
@@ -93,7 +95,14 @@ impl<'a> Server<'a> {
                     "openClose": true,
                     "change": 2,
                     "save": {"includeText": false}
-                }
+                },
+                "documentSymbolProvider": true,
+                "definitionProvider": true,
+                "declarationProvider": true,
+                "referencesProvider": true,
+                "documentHighlightProvider": true,
+                "foldingRangeProvider": true,
+                "selectionRangeProvider": true
             },
             "serverInfo": {"name": "elsmith", "version": env!("CARGO_PKG_VERSION")}
         });
@@ -114,8 +123,70 @@ impl<'a> Server<'a> {
         match method {
             "shutdown" if empty_params(&params) && self.enter(Event::Shutdown) => Ok(Value::Null),
             "shutdown" => Err((-32602, "Invalid shutdown parameters")),
+            "textDocument/documentSymbol"
+            | "textDocument/definition"
+            | "textDocument/declaration"
+            | "textDocument/references"
+            | "textDocument/documentHighlight"
+            | "textDocument/foldingRange"
+            | "textDocument/selectionRange" => self.navigate(method, &params),
             _ => Err((-32601, "Method not found")),
         }
+    }
+
+    fn navigate(&self, method: &str, params: &Value) -> Result<Value, (i32, &'static str)> {
+        const INVALID: (i32, &str) = (-32602, "Invalid parameters");
+        let uri = params
+            .pointer("/textDocument/uri")
+            .and_then(Value::as_str)
+            .ok_or(INVALID)?;
+        let position = || {
+            params
+                .get("position")
+                .and_then(|value| serde_json::from_value::<Position>(value.clone()).ok())
+                .ok_or(INVALID)
+        };
+        let Some(document) = self.documents.get(uri) else {
+            return Ok(match method {
+                "textDocument/definition" | "textDocument/declaration" => Value::Null,
+                _ => json!([]),
+            });
+        };
+        let session = self.session.as_ref().ok_or(INVALID)?;
+        let lines = Lines::new(&document.text, capabilities::position_encoding(session));
+        let analysis = || document.analysis();
+        Ok(match method {
+            "textDocument/documentSymbol" => {
+                navigation::document_symbols(&document.text, &lines, analysis())
+            }
+            "textDocument/definition" => {
+                navigation::definition(uri, &lines, analysis(), position()?, false)
+            }
+            "textDocument/declaration" => {
+                navigation::definition(uri, &lines, analysis(), position()?, true)
+            }
+            "textDocument/references" => {
+                let include = params
+                    .pointer("/context/includeDeclaration")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                navigation::references(uri, &lines, analysis(), position()?, include)
+            }
+            "textDocument/documentHighlight" => {
+                navigation::highlight(&lines, analysis(), position()?)
+            }
+            "textDocument/foldingRange" => {
+                navigation::folding_ranges(&document.text, &document.tree, &lines)
+            }
+            _ => {
+                let positions: Vec<Position> = params
+                    .get("positions")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    .ok_or(INVALID)?;
+                navigation::selection_ranges(&document.tree, &lines, &positions)
+                    .unwrap_or(Value::Null)
+            }
+        })
     }
 
     fn notify(&mut self, method: &str, params: Value) -> Option<Value> {
