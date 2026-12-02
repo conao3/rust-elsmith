@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
-use elsmith::{lsp, trust};
+use elsmith::{elisp_header, lsp, trust};
 use serde_json::{Value, json};
 
 #[derive(Parser)]
@@ -79,34 +79,11 @@ enum Trust {
     },
 }
 
-fn lexical_binding(text: &str) -> Option<bool> {
-    let mut lines = text.lines();
-    let header = lines.next()?;
-    let header = if header.starts_with("#!") {
-        lines.next()?
-    } else {
-        header
-    };
-    let (_, rest) = header.split_once("-*-")?;
-    let (cookie, _) = rest.split_once("-*-")?;
-    cookie.split(';').find_map(|property| {
-        let (name, value) = property.split_once(':')?;
-        if name.trim() != "lexical-binding" {
-            return None;
-        }
-        match value.trim() {
-            "t" => Some(true),
-            "nil" => Some(false),
-            _ => None,
-        }
-    })
-}
-
 fn check_file(path: &Path) -> io::Result<Value> {
     let text = fs::read_to_string(path)?;
     Ok(json!({
         "File": path.to_string_lossy(),
-        "LexicalBinding": lexical_binding(&text),
+        "LexicalBinding": elisp_header::lexical_cookie(&text).as_json(),
         "Lines": text.lines().count(),
         "Bytes": text.len(),
         "Diagnostics": [],
@@ -224,25 +201,5 @@ fn main() -> ExitCode {
             eprintln!("elsmith: {err}");
             ExitCode::from(code)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_only_the_eligible_header() {
-        assert_eq!(
-            lexical_binding(";;; file.el -*- mode: elisp; lexical-binding: t; -*-\r\n"),
-            Some(true)
-        );
-        assert_eq!(
-            lexical_binding("#!/bin/false\n;; -*- lexical-binding: nil -*-\n"),
-            Some(false)
-        );
-        assert_eq!(lexical_binding("\n;; -*- lexical-binding: t -*-"), None);
-        assert_eq!(lexical_binding(";; lexical-binding: t"), None);
-        assert_eq!(lexical_binding(""), None);
     }
 }

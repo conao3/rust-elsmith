@@ -1,0 +1,2 @@
+
+(setq probe lexical-binding)
