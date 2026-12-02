@@ -1,9 +1,14 @@
-.PHONY: build check audit check-protocol check-editors corpus lexical-oracle scope-oracle bench-startup bench-slo
+.PHONY: build check audit check-binary check-protocol check-editors corpus lexical-oracle scope-oracle bench-startup bench-slo
 
 EMACS_LISP = $$(emacs -Q --batch --eval '(princ (expand-file-name "../lisp" data-directory))')
 
 build:
 	cargo build
+
+ifndef ELSMITH_BINARY
+ELSMITH_BINARY = target/debug/elsmith
+check-binary: build
+endif
 
 check:
 	nix fmt -- --ci
@@ -17,18 +22,18 @@ check:
 audit:
 	lake -d audit build --wfail
 
-check-protocol: build
+check-protocol: check-binary
 	mkdir -p test-out
 	rm -f test-out/strict.ndjson test-out/proxy.ndjson test-out/proxy-full.ndjson
-	XDG_CACHE_HOME=$(CURDIR)/test-out/cache target/debug/elsmith catalog build-catalog > test-out/catalog.json
-	XDG_CACHE_HOME=$(CURDIR)/test-out/cache lsp-touchstone check check-server --record-file test-out/strict.ndjson --open-file tests/fixtures/sample.el --language-id emacs-lisp --server-command-args target/debug/elsmith server run-server > test-out/strict.json
-	python3 tests/protocol_proxy.py
+	XDG_CACHE_HOME="$(CURDIR)/test-out/cache" "$(ELSMITH_BINARY)" catalog build-catalog > test-out/catalog.json
+	XDG_CACHE_HOME="$(CURDIR)/test-out/cache" lsp-touchstone check check-server --record-file test-out/strict.ndjson --open-file tests/fixtures/sample.el --language-id emacs-lisp --server-command-args "$(ELSMITH_BINARY)" server run-server > test-out/strict.json
+	python3 tests/protocol_proxy.py "$(ELSMITH_BINARY)"
 	lsp-touchstone check check-record --target both --record-file test-out/proxy.ndjson > test-out/proxy.json
 	lsp-touchstone check check-record --target both --record-file test-out/proxy-full.ndjson > test-out/proxy-full.json
 	python3 tests/protocol_report.py test-out/strict.json test-out/proxy.json test-out/proxy-full.json
 
-check-editors: build
-	python3 tests/editors.py
+check-editors: check-binary
+	python3 tests/editors.py --binary "$(ELSMITH_BINARY)"
 
 corpus:
 	lisp="$(EMACS_LISP)" && test -d "$$lisp" && ELSMITH_EMACS_LISP="$$lisp" cargo test --test corpus -- --nocapture

@@ -19,28 +19,23 @@
   <a href="#cli">CLI</a> |
   <a href="#workspace-trust">Workspace trust</a> |
   <a href="#development">Development</a> |
-  <a href="AGENTS.md">Proofs and mutation audit</a>
+  <a href="#lean-verification">Lean verification</a>
 </p>
 
 # Elsmith
 
-Elsmith implements milestone M4. It parses Emacs Lisp into a lossless syntax tree, analyzes Lisp-2 scopes and indexes the workspace. It answers these requests over stdio:
+Elsmith parses Emacs Lisp into a lossless syntax tree, resolves Lisp-2 bindings and indexes the workspace. It serves LSP over stdio and reuses unchanged forms after buffer edits.
 
-- `textDocument/completion` and `completionItem/resolve` offer local bindings, workspace definitions and the Emacs catalog. The candidates depend on the context: a function, a variable, a keyword, a quoted symbol or a feature after `require`. Resolving a workspace definition whose feature the file does not require yet adds `(require 'FEATURE)` when the client lists `additionalTextEdits` in `completionItem.resolveSupport.properties`.
-- `textDocument/hover` shows the argument list, the role of the symbol, where it is defined and the docstring as Markdown or plain text.
-- `textDocument/signatureHelp` marks the active parameter across `&optional`, `&rest` and `&key`.
-- `textDocument/semanticTokens/full`, `full/delta` and `range` classify symbols with the roles of Emacs 31.1 `elisp-scope`.
-- `textDocument/inlayHint` and `inlayHint/resolve` label call arguments with parameter names.
-- `workspace/symbol` searches definitions in open buffers and indexed files.
-- `textDocument/definition`, `declaration` and `references` cross files. The text of an open buffer, saved or not, takes precedence over the file on disk. Standard library definitions open from a decompressed copy of the `.el.gz` file. A C primitive or variable opens at its definition when the C source of that Emacs is installed. Otherwise the definition result is empty, and hover still shows the argument list, the C file name and the docstring.
-- `textDocument/documentSymbol`, `documentHighlight`, `foldingRange` and `selectionRange` work within one file.
-- `textDocument/prepareRename` and `rename` update lexical bindings and uniquely defined workspace functions. Local renames use the Lean capture check. Workspace renames require an editable definition and statically resolved references with round-trippable source ranges.
-- `textDocument/formatting`, `rangeFormatting` and `onTypeFormatting` indent code using the Emacs 31.1 table and static `(declare (indent N))` declarations. Edits affect leading whitespace. The formatter preserves comment and string contents and skips forms with function indenters or unclosed strings.
-- `textDocument/prepareCallHierarchy` and `callHierarchy/incomingCalls` and `outgoingCalls` trace direct calls and statically named higher-order calls between workspace and local functions.
+| Feature | What Elsmith supplies |
+| --- | --- |
+| Navigation | Definitions, declarations and references across open buffers, indexed files and the Emacs catalog. Open buffers take priority over disk. Document symbols, highlights, folding ranges and selection ranges work within a file. |
+| Completion and help | Context-aware completion, hover with argument lists and docstrings, and signature help for `&optional`, `&rest` and `&key`. Completion resolve can add a missing `require` when the client declares support for `additionalTextEdits`. |
+| Semantic display | Full, delta and range semantic tokens based on Emacs 31.1 `elisp-scope`, parameter-name inlay hints and workspace symbol search. |
+| Diagnostics and fixes | Static findings during edits, push or pull delivery, and exact quick fixes. Trusted workspaces also get Emacs byte-compile, Checkdoc, optional package-lint and explicit macro expansion. |
+| Rename and call hierarchy | Capture-checked lexical renames, renames of uniquely defined workspace functions, and incoming and outgoing calls for statically identifiable callees. |
+| Formatting | Document, range and on-type indentation from the Emacs 31.1 table and static `(declare (indent N))` declarations. Edits affect leading whitespace and preserve comments and strings. Forms with function indenters or unclosed strings are skipped. |
 
-The parser reads the full Emacs reader syntax, recovers from broken input and preserves every byte of the source. It re-parses edits incrementally and stops at the first unchanged top-level form.
-
-The Rust executable runs with no Emacs or Lean installation. Without Emacs, static features use the open buffers and the workspace index. Lean proves the rules for positions, replacements, the lifecycle, capabilities, the `lexical-binding` cookie, symbol resolution, the active signature parameter and diagnostic snapshot acceptance. [leanfran](https://github.com/conao3/lean-leanfran) compiles these rules into the executable. Verification also relies on the code generator, Rust's parser, framing and JSON adapters, the atomic response claim, and filesystem canonicalization. Tests cover those integration points. They parse the Emacs 31.1 `lisp/` tree, apply random edits, compare symbol roles with Emacs `elisp-scope` and run live sessions with [lsp-touchstone](https://github.com/conao3/rust-lsp-touchstone).
+The executable runs without an Emacs or Lean installation. Emacs adds the [catalog](#emacs-catalog) and the optional [trusted workspace features](#workspace-trust).
 
 ## Emacs catalog
 
@@ -69,16 +64,24 @@ The index walks each root with `.gitignore` rules. It also reads the files direc
 
 ## Install and run
 
-From a checkout with Nix flakes enabled:
+With Nix flakes enabled, run Elsmith directly from GitHub or install it on your PATH.
 
 ```bash
-nix profile add .
-elsmith server run-server
+nix run github:conao3/rust-elsmith -- server run-server
+nix profile add github:conao3/rust-elsmith
 ```
 
-Run directly from the checkout with `nix run . -- server run-server`. The flake targets x86_64 Linux and aarch64 macOS.
+The flake supports x86_64 Linux and aarch64 macOS. From a checkout, use `nix run . -- server run-server`.
 
-Configure an LSP client for Emacs Lisp to start `["elsmith", "server", "run-server"]`. The server reserves stdout for LSP frames.
+Once the crate is published, install it from crates.io with Cargo.
+
+```bash
+cargo install elsmith --locked
+```
+
+To install the current source with Cargo, use `cargo install --git https://github.com/conao3/rust-elsmith --locked`. Cargo builds from the generated Rust checked into the repository.
+
+Point your editor at `elsmith server run-server`. The server reserves stdout for LSP frames. If you installed Elsmith somewhere outside the editor's PATH, use the absolute executable path in the corresponding example.
 
 ## CLI
 
@@ -106,7 +109,7 @@ The user manages trust with `elsmith trust add-root` and `elsmith trust remove-r
 
 Each workspace root must match a canonical directory in the list. Resolved file and dependency targets must also lie inside a trusted canonical root, including targets reached through symbolic links. The server tracks an epoch that advances when it observes a revocation. Changes to trust come exclusively from the user allowlist. Initialization options, configuration notifications, project files and execute commands have no trust authority.
 
-Trust delegates permission to execute project code during byte compilation, linting and macro expansion. Grant it only to projects and dependencies you are willing to execute. Each job has its own temporary directory, a cleared environment and a ten-second time limit. Revocation stops running jobs and clears their diagnostics and macro expansions. The catalog job uses only the user-chosen Emacs binary and standard libraries, so it runs in untrusted workspaces as well.
+Trust delegates permission to execute project code during byte compilation, linting and macro expansion. Grant it only to projects and dependencies you are willing to execute. Each job has its own temporary directory, a cleared environment and a ten-second time limit. Job code runs with the server user's OS permissions. Revocation stops running jobs and clears their diagnostics and macro expansions. The catalog job uses only the user-chosen Emacs binary and standard libraries, so it runs in untrusted workspaces as well.
 
 ## Diagnostics and code actions
 
@@ -118,20 +121,66 @@ To expand a project macro, call `workspace/executeCommand` with command `elsmith
 
 ## Editor setup
 
-Add the following entry to `eglot-server-programs` for Eglot.
+### VS Code
 
-```elisp
-(add-to-list 'eglot-server-programs
-             '(emacs-lisp-mode . ("elsmith" "server" "run-server")))
+Create a local client extension with the two files below in a directory outside the workspace you want to edit. The selector attaches to local `.el` files. [VS Code language server guide](https://code.visualstudio.com/api/language-extensions/language-server-extension-guide)
+
+`package.json`
+
+```json
+{
+  "name": "elsmith-local",
+  "version": "0.0.1",
+  "publisher": "local",
+  "engines": { "vscode": "^1.82.0" },
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:emacs-lisp"],
+  "contributes": {
+    "languages": [{ "id": "emacs-lisp", "aliases": ["Emacs Lisp"], "extensions": [".el"] }]
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "The language server starts when the workspace is trusted."
+    },
+    "virtualWorkspaces": false
+  },
+  "dependencies": { "vscode-languageclient": "9.0.1" }
+}
 ```
 
-Add the equivalent entry to `vowls-server-programs` for vowls.
+`extension.js`
 
-```elisp
-(add-to-list 'vowls-server-programs
-             '((emacs-lisp-mode :language-id "emacs-lisp")
-               . ("elsmith" "server" "run-server")))
+```javascript
+const vscode = require("vscode");
+const { LanguageClient } = require("vscode-languageclient/node");
+
+let client;
+
+async function startClient() {
+  client = new LanguageClient(
+    "elsmith",
+    "Elsmith",
+    { command: "elsmith", args: ["server", "run-server"] },
+    { documentSelector: [{ scheme: "file", language: "emacs-lisp", pattern: "**/*.el" }] },
+  );
+  await client.start();
+}
+
+exports.activate = async function (context) {
+  if (vscode.workspace.isTrusted) {
+    await startClient();
+  } else {
+    context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(startClient));
+  }
+};
+
+exports.deactivate = () => client?.stop();
 ```
+
+From the extension directory, run `npm install`, then launch the Extension Development Host with `code --new-window --extensionDevelopmentPath="$PWD" /path/to/project`. Use VS Code's **Manage Workspace Trust** command to allow the extension in that folder, then open an `.el` file. Trust in VS Code allows client activation. Emacs jobs still require an entry in the Elsmith allowlist. [VS Code Workspace Trust guide](https://code.visualstudio.com/api/extension-guides/workspace-trust)
+
+### Neovim
 
 Neovim uses the `lisp` filetype for both Emacs Lisp and Common Lisp. Match `*.el` when starting Elsmith.
 
@@ -150,6 +199,110 @@ vim.api.nvim_create_autocmd({ "BufReadPost", "BufNewFile" }, {
 })
 ```
 
+### Vim
+
+With [vim-lsp](https://github.com/prabirshrestha/vim-lsp) installed, add this to `.vimrc`. The compound filetype keeps Vim's Lisp highlighting and activates Elsmith only for `.el`. Use `:LspHover`, `:LspDefinition` and `:LspRename` from the buffer.
+
+```vim
+let g:markdown_fenced_languages = get(g:, 'markdown_fenced_languages', []) + ['elisp=lisp']
+
+augroup elsmith_lsp
+  autocmd!
+  autocmd BufRead,BufNewFile *.el setlocal filetype=lisp.elsmith
+  autocmd User lsp_setup call lsp#register_server({
+        \ 'name': 'elsmith',
+        \ 'cmd': {server_info -> ['elsmith', 'server', 'run-server']},
+        \ 'allowlist': ['lisp.elsmith'],
+        \ 'languageId': {server_info -> 'emacs-lisp'},
+        \ })
+augroup END
+```
+
+### Emacs
+
+Choose one LSP client. For [vowls.el](https://github.com/conao3/vowls.el), use `M-x vowls-ensure` in an Emacs Lisp buffer or enable the hook below.
+
+```elisp
+(with-eval-after-load 'vowls
+  (add-to-list 'vowls-server-programs
+               '((emacs-lisp-mode :language-id "emacs-lisp")
+                 . ("elsmith" "server" "run-server"))))
+(add-hook 'emacs-lisp-mode-hook #'vowls-ensure)
+```
+
+For Eglot, use `M-x eglot` or enable `eglot-ensure` from the mode hook.
+
+```elisp
+(with-eval-after-load 'eglot
+  (add-to-list 'eglot-server-programs
+               '((emacs-lisp-mode :language-id "emacs-lisp")
+                 . ("elsmith" "server" "run-server"))))
+```
+
+For [lsp-mode](https://emacs-lsp.github.io/lsp-mode/page/adding-new-language/), register an Emacs Lisp client and run `M-x lsp`.
+
+```elisp
+(with-eval-after-load 'lsp-mode
+  (add-to-list 'lsp-language-id-configuration '(emacs-lisp-mode . "emacs-lisp"))
+  (lsp-register-client
+   (make-lsp-client :new-connection (lsp-stdio-connection '("elsmith" "server" "run-server"))
+                    :activation-fn (lsp-activate-on "emacs-lisp")
+                    :server-id 'elsmith
+                    :priority 1)))
+```
+
+### Helix
+
+Add this to `~/.config/helix/languages.toml`. It extends the built-in `elisp` language. Open an `.el` file and use `hx --health elisp` to check the configuration. [Helix language configuration](https://docs.helix-editor.com/master/languages.html)
+
+```toml
+[language-server.elsmith]
+command = "elsmith"
+args = ["server", "run-server"]
+
+[[language]]
+name = "elisp"
+language-id = "emacs-lisp"
+language-servers = ["elsmith"]
+roots = ["elsmith.toml", ".git"]
+```
+
+## Lean verification
+
+Lean proves the rules for position and edit boundaries, document replacement, lifecycle transitions and response claims, capability negotiation, the `lexical-binding` cookie, Lisp-2 resolution and capture checks, the active signature parameter and diagnostic snapshot acceptance. [leanfran](https://github.com/conao3/lean-leanfran) generates the Rust implementations. The syntax tree, JSON and stdio transport, the atomic response claim and filesystem integration run in Rust and have integration tests.
+
+`make audit` runs leanassay's `#assay` against the generated functions that Rust calls and against selected helpers. Equivalent mutants match the original on the inputs tested. Lean's type checker rejects the untyped mutants.
+
+| Function | Mutants | Killed | Holes | Equivalent | Untyped |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `resolve` | 2 | 2 | 0 | 0 | 0 |
+| `offset` | 4 | 4 | 0 | 0 | 0 |
+| `replaceRange` | 3 | 3 | 0 | 0 | 0 |
+| `transition` | 75 | 63 | 0 | 0 | 12 |
+| `requestAllowed` | 3 | 3 | 0 | 0 | 0 |
+| `completeOrCancel` | 6 | 6 | 0 | 0 | 0 |
+| `negotiateSession` | 1 | 1 | 0 | 0 | 0 |
+| `parseLexicalCookie` | 1 | 1 | 0 | 0 | 0 |
+| `scanLoop` | 13 | 10 | 0 | 0 | 3 |
+| `feed` | 90 | 61 | 0 | 1 | 28 |
+| `readName` | 9 | 9 | 0 | 0 | 0 |
+| `readValue` | 14 | 13 | 0 | 0 | 1 |
+| `verdict` | 9 | 9 | 0 | 0 | 0 |
+| `resolveSymbol` | 16 | 13 | 0 | 0 | 3 |
+| `canLocalRename` | 5 | 5 | 0 | 0 | 0 |
+| `declaredSpecial` | 11 | 8 | 0 | 0 | 3 |
+| `renameSite` | 3 | 3 | 0 | 0 | 0 |
+| `keepsResolution` | 7 | 7 | 0 | 0 | 0 |
+| `activeParameter` | 3 | 3 | 0 | 0 | 0 |
+| `activeFrom` | 23 | 12 | 0 | 0 | 11 |
+| `keyIndex` | 16 | 13 | 0 | 0 | 3 |
+| `governingKey` | 9 | 4 | 0 | 0 | 5 |
+| `acceptDiagnostics` | 14 | 13 | 0 | 0 | 1 |
+
+Every function has zero untested and zero timed-out mutants. Untyped mutants are reported by leanassay as stillborn.
+
+See [the proof details](AGENTS.md#lean-proofs) and [audit inputs](audit/Audit/).
+
 ## Development
 
 ```bash
@@ -165,6 +318,46 @@ nix build
 
 `make check` runs formatting, Clippy, Lean proof checking, Rust tests and stdio tests for rename, call hierarchy and formatting. The formatting test compares a supported fixture with Emacs `indent-region` and checks idempotence. Stage the generated `lean/` and `.leanfran/cache/` files before this check. The Rust tests parse every `.el` and `.el.gz` file of the devShell Emacs. `make corpus` prints the corpus statistics. `make audit` checks for gaps in the theorems with leanassay. `make check-protocol` records a strict-client session and two proxy sessions in `test-out/`. One proxy session declares only push diagnostic support. The other exercises pull diagnostics, UTF-8 positions, Markdown and resolve support. Every report must have zero errors and zero warnings. `make scope-oracle` regenerates `tests/fixtures/scope/expected.json` with Emacs `elisp-scope`, and `make lexical-oracle` regenerates the `lexical-binding` fixtures.
 
-`make check-editors` runs Emacs 31.1 with vowls and Eglot and Neovim 0.12.6 against Elsmith through lsp-touchstone. It verifies diagnostics, completion and resolve, hover, the displayed definition and cursor in a decompressed standard-library file, rename, formatting and a zero server exit status. Logs and protocol reports are written to `test-out/editors/`. The vowls record requires zero errors and warnings on both ends. The Eglot 31.1 record includes client warnings for the `$streamingDiagnostics` extension and the empty object sent with `exit`.
+`make check-editors` runs Emacs 31.1 with vowls and Eglot and Neovim 0.12.6 against Elsmith through lsp-touchstone. The vowls session also opens a pinned copy of `vowls.el`, jumps to a definition in `vowls-server.el` and saves a lexical rename. It verifies diagnostics, completion and resolve, hover, the displayed definition and cursor in a decompressed standard-library file, rename, formatting and a zero server exit status. Logs and protocol reports are written to `test-out/editors/`. The vowls record requires zero errors and warnings on both ends. The Eglot 31.1 record includes client warnings for the `$streamingDiagnostics` extension and the empty object sent with `exit`.
 
 `make bench-slo` measures a release build over stdio with the vowls source revision from the flake lock. It records one cold catalog build and 25 samples per latency metric. It measures requests both at idle and while a trusted save's Emacs job is in progress. The report in `test-out/slo.json` includes raw samples, startup median, nearest-rank p95 and whether each value meets its target.
+
+To test the Nix package using those same sessions, run the following after `nix build`.
+
+```bash
+nix run . -- --version
+nix develop --command make check-protocol check-editors ELSMITH_BINARY=result/bin/elsmith
+```
+
+## Performance
+
+The Nix release build was measured over stdio on x86_64 Linux with an Intel Core i5-8400 and GNU Emacs 31.1. The [pinned vowls source](https://github.com/conao3/vowls.el/tree/a1727c661ba1362c6bdcf86e2f157acf820c184e) contains 23 Emacs Lisp files. The edit and save probes run in a temporary copy of the 29,088-byte `vowls-server.el`. Each statistic uses 25 samples, with one sample for the cold catalog build. During-compile requests start and finish while the Emacs job is in progress.
+
+| Measurement | Statistic | Time | Target | Result |
+| --- | --- | ---: | ---: | --- |
+| Cached initialize | Median | 1.788 ms | &lt; 30 ms | Met |
+| Cold catalog build | Single run | 1,373 ms | &lt; 2,000 ms | Met |
+| Edit to static diagnostics | p95 | 11.88 ms | &lt; 5 ms | Missed |
+| Completion (idle) | p95 | 0.65 ms | &lt; 10 ms | Met |
+| Hover (idle) | p95 | 0.303 ms | &lt; 10 ms | Met |
+| Definition (idle) | p95 | 0.356 ms | &lt; 10 ms | Met |
+| Semantic tokens (idle) | p95 | 4.38 ms | &lt; 10 ms | Met |
+| Completion (during compile) | p95 | 2.751 ms | &lt; 25 ms | Met |
+| Hover (during compile) | p95 | 1.264 ms | &lt; 25 ms | Met |
+| Definition (during compile) | p95 | 1.473 ms | &lt; 25 ms | Met |
+| Semantic tokens (during compile) | p95 | 21.726 ms | &lt; 25 ms | Met |
+| Trusted save to byte-compile diagnostics | p95 | 407.305 ms | &lt; 400 ms | Missed |
+
+![Latency relative to each target. Static diagnostics and trusted-save diagnostics exceeded their targets.](docs/assets/slo.svg)
+
+To repeat the benchmark with the built package, use `nix develop --command python3 tests/slo_bench.py --binary result/bin/elsmith`. The raw samples and targets are written to `test-out/slo.json`.
+
+## Release
+
+For a new crate, the owner first publishes the current version with `cargo publish --locked` from a clean checkout using a short-lived crates.io API token. Once the crate exists, register GitHub repository `conao3/rust-elsmith` and workflow `release.yml` in the crate's Trusted Publishing settings. Leave the environment field blank. [crates.io Trusted Publishing](https://crates.io/docs/trusted-publishing)
+
+Dispatch the release workflow on `master` and choose the version increment. It checks the Cargo package, pushes the version commit and tag atomically, publishes the crate through OIDC and creates the [GitHub Release](https://github.com/conao3/rust-elsmith/releases) with generated notes.
+
+```bash
+gh workflow run release.yml --repo conao3/rust-elsmith --ref master -f version_bump=patch
+```

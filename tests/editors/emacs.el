@@ -39,6 +39,42 @@
       (vowls-send-changes)
     (eglot--signal-textDocument/didChange)))
 
+(defun elsmith-test-dogfood (file)
+  (let ((buffer (find-file file)))
+    (unwind-protect
+        (progn
+          (vowls-ensure)
+          (elsmith-test-wait (lambda () (memq elsmith-test-server vowls--opened))
+                             "vowls.el didOpen")
+          (let* ((hover (elsmith-test-request :textDocument/hover
+                                              (elsmith-test-point "(vowls--comm")))
+                 (contents (plist-get hover :contents)))
+            (cl-assert (string-match-p "vowls--command" (format "%S" contents))))
+          (let ((backend (xref-find-backend)))
+            (xref-find-definitions (xref-backend-identifier-at-point backend)))
+          (elsmith-test-wait (lambda () (and buffer-file-name
+                                            (string-suffix-p "/vowls-server.el" buffer-file-name)))
+                             "vowls--command definition jump")
+          (cl-assert (looking-at-p "vowls--command"))
+          (switch-to-buffer buffer)
+          (let ((expected (replace-regexp-in-string
+                           "(let ((name (file-name-nondirectory"
+                           "(let ((server-name (file-name-nondirectory"
+                           (replace-regexp-in-string "(concat name" "(concat server-name"
+                                                     (buffer-string) t t)
+                           t t)))
+            (elsmith-test-point "(let ((nam")
+            (vow-wait (vowls-rename "server-name") 10)
+            (cl-assert (equal (buffer-string) expected))
+            (elsmith-test-flush)
+            (save-buffer)
+            (with-temp-buffer
+              (insert-file-contents file)
+              (cl-assert (equal (buffer-string) expected)))))
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer (set-buffer-modified-p nil))
+        (kill-buffer buffer)))))
+
 (if elsmith-test-vowls (require 'vowls) (require 'eglot))
 
 (let* ((file (plist-get elsmith-test-config :file))
@@ -50,7 +86,7 @@
        (enable-local-variables nil)
        (indent-tabs-mode nil)
        (buffer (find-file file))
-       (needle "elsmith-editor-unbound"))
+       (needle "elsmith-editor-unused"))
   (unwind-protect
       (progn
         (if elsmith-test-vowls
@@ -80,7 +116,7 @@
         (elsmith-test-wait
          (lambda ()
            (cl-some (lambda (diagnostic)
-                      (string-match-p (concat "Unknown variable.*" needle)
+                      (string-match-p (concat "Unused local variable.*" needle)
                                       (flymake-diagnostic-text diagnostic)))
                     (flymake-diagnostics)))
          "Elsmith diagnostic in Flymake")
@@ -108,13 +144,16 @@
         (if elsmith-test-vowls
             (vow-wait (vowls-rename "renamed") 10)
           (eglot-rename "renamed"))
-        (cl-assert (string-match-p "((renamed input))" (buffer-string)))
+        (cl-assert (string-match-p "((renamed input)" (buffer-string)))
         (elsmith-test-flush)
         (if elsmith-test-vowls
             (vow-wait (vowls-format-buffer) 10)
           (eglot-format-buffer))
         (cl-assert (equal (buffer-string) (plist-get elsmith-test-config :expected)))
         (elsmith-test-flush)
+        (when-let* ((dogfood (plist-get elsmith-test-config :dogfood)))
+          (elsmith-test-dogfood dogfood)
+          (switch-to-buffer buffer))
         (let ((process (jsonrpc--process elsmith-test-server)))
           (if elsmith-test-vowls
               (progn
@@ -127,9 +166,11 @@
           (cl-assert (zerop (process-exit-status process))))
         (with-temp-file (plist-get elsmith-test-config :result)
           (insert (json-serialize
-                   (list :version emacs-version :diagnostic needle
-                         :definition (plist-get elsmith-test-config :definitionText)
-                         :exitStatus 0)))))
+                   (append (list :version emacs-version :diagnostic needle
+                                 :definition (plist-get elsmith-test-config :definitionText)
+                                 :exitStatus 0)
+                           (when (plist-get elsmith-test-config :dogfood)
+                             (list :dogfood "vowls.el hover, cross-file definition and saved rename")))))))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer (set-buffer-modified-p nil))
       (kill-buffer buffer))))

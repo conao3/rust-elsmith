@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import select
@@ -351,7 +352,7 @@ def diagnostics(proc, encoding, pull):
     send(proc, event("textDocument/didClose", {"textDocument": document}))
 
 
-def session(record, capabilities, encoding, full):
+def session(binary, record, capabilities, encoding, full):
     with tempfile.TemporaryDirectory() as directory:
         log = Path(directory, "server.log")
         cmd = [
@@ -361,7 +362,7 @@ def session(record, capabilities, encoding, full):
             "--record-file",
             record,
             "--server-command-args",
-            "target/debug/elsmith",
+            binary,
             "server",
             "run-server",
             "--log-file",
@@ -465,8 +466,11 @@ def session(record, capabilities, encoding, full):
 
 
 def main():
-    session("test-out/proxy.ndjson", {"textDocument": {"publishDiagnostics": {}}}, "utf-16", False)
-    session("test-out/proxy-full.ndjson", FULL_CAPABILITIES, "utf-8", True)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary", nargs="?", default="target/debug/elsmith")
+    binary = str(Path(parser.parse_args().binary).resolve())
+    session(binary, "test-out/proxy.ndjson", {"textDocument": {"publishDiagnostics": {}}}, "utf-16", False)
+    session(binary, "test-out/proxy-full.ndjson", FULL_CAPABILITIES, "utf-8", True)
 
 
 if __name__ == "__main__":

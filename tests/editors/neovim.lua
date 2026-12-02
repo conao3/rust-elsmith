@@ -60,7 +60,7 @@ assert(candidate and request("completionItem/resolve", candidate).documentation)
 vim.lsp.diagnostic._refresh(buffer, client.id)
 wait(function()
   for _, diagnostic in ipairs(vim.diagnostic.get(buffer)) do
-    if diagnostic.source == "elsmith" and diagnostic.message:find("elsmith%-editor%-unbound") then
+    if diagnostic.source == "elsmith" and diagnostic.message:find("elsmith%-editor%-unused") then
       return true
     end
   end
@@ -84,7 +84,7 @@ local prepared = request("textDocument/prepareRename", point("((loc"))
 assert(prepared.placeholder == "local")
 vim.lsp.buf.rename("renamed")
 wait(function()
-  return table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, true), "\n"):find("((renamed input))", 1, true)
+  return table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, true), "\n"):find("((renamed input)", 1, true)
 end, "rename edit")
 vim.lsp.buf.format({ async = false, bufnr = buffer, timeout_ms = 10000 })
 local text = table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, true), "\n") .. "\n"
@@ -96,7 +96,7 @@ assert(exit_status == 0, exit_status)
 
 vim.fn.writefile({ vim.json.encode({
   version = vim.version(),
-  diagnostic = "elsmith-editor-unbound",
+  diagnostic = "elsmith-editor-unused",
   definition = cfg.definitionText,
   exitStatus = exit_status,
   commonLispUnattached = true,

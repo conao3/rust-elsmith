@@ -1,7 +1,9 @@
+import argparse
 import gzip
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -13,18 +15,16 @@ OUTPUT = ROOT / "test-out/editors"
 FIXTURE = """;;; sample.el --- Editor fixture -*- lexical-binding: t; -*-
 (require 'seq)
 (defun elsmith-editor-probe (input)
-(let ((local input))
+(let ((local input) (elsmith-editor-unused nil))
 (list local
-(seq-filter #'identity local)
-elsmith-editor-unbound)))
+(seq-filter #'identity local))))
 """
 FORMATTED = """;;; sample.el --- Editor fixture -*- lexical-binding: t; -*-
 (require 'seq)
 (defun elsmith-editor-probe (input)
-  (let ((renamed input))
+  (let ((renamed input) (elsmith-editor-unused nil))
     (list renamed
-          (seq-filter #'identity renamed)
-          elsmith-editor-unbound)))
+          (seq-filter #'identity renamed))))
 """
 
 
@@ -73,7 +73,7 @@ def verify_record(record, editor):
     return {"errors": report["Errors"], "warnings": report["Warnings"]}
 
 
-def run(editor, project, expected_definition):
+def run(editor, project, expected_definition, binary):
     project.mkdir()
     subprocess.run(["git", "init", "-q", str(project)], check=True)
     source = project / "sample.el"
@@ -92,10 +92,14 @@ def run(editor, project, expected_definition):
         "expected": FORMATTED, "result": str(result),
         "command": [
             "lsp-touchstone", "proxy", "run-proxy", "--record-file", str(record),
-            "--server-command-args", str(ROOT / "target/debug/elsmith"), "server", "run-server",
+            "--server-command-args", str(binary), "server", "run-server",
             "--log-file", str(base.with_suffix(".server.log")),
         ],
     }
+    if editor == "vowls":
+        for library in Path(os.environ["ELSMITH_TEST_VOWLS"]).glob("*.el"):
+            shutil.copyfile(library, project / library.name)
+        config["dogfood"] = str(project / "vowls.el")
     config_path = project / "editor.json"
     config_path.write_text(json.dumps(config))
     env = dict(
@@ -127,11 +131,16 @@ def run(editor, project, expected_definition):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/elsmith")
+    parser.add_argument("editors", nargs="*", choices=("vowls", "eglot", "neovim"))
+    args = parser.parse_args()
     OUTPUT.mkdir(parents=True, exist_ok=True)
     expected = definition()
-    names = tuple(sys.argv[1:]) or ("vowls", "eglot", "neovim")
+    names = args.editors or ("vowls", "eglot", "neovim")
     with tempfile.TemporaryDirectory(prefix="elsmith-editors-") as directory:
-        summary = {name: run(name, Path(directory) / name, expected) for name in names}
+        summary = {name: run(name, Path(directory) / name, expected, args.binary.resolve())
+                   for name in names}
     (OUTPUT / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
 

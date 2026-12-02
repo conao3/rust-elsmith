@@ -5,6 +5,12 @@ edition = "2024"
 description = "An Emacs Lisp language server with Lean-verified protocol and editing rules"
 license = "Apache-2.0"
 repository = "https://github.com/conao3/rust-elsmith"
+readme = "README.md"
+keywords = ["emacs", "elisp", "language-server", "lsp"]
+categories = ["development-tools", "command-line-utilities"]
+
+[package.metadata]
+changelog = "https://github.com/conao3/rust-elsmith/releases"
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
