@@ -39,6 +39,8 @@ Elsmith parses Emacs Lisp into a lossless syntax tree, resolves Lisp-2 bindings 
 
 The executable runs without an Emacs or Lean installation. Emacs adds the [catalog](#emacs-catalog) and the optional [trusted workspace features](#workspace-trust).
 
+The name `elsmith` combines `el` (Emacs Lisp), `ls` (language server) and `smith` (craftsperson).
+
 ## Emacs catalog
 
 The server finds Emacs in this order: `--emacs`, `emacs_path` in `$XDG_CONFIG_HOME/elsmith/config.toml`, then the absolute directories of `PATH`. `--emacs` and `emacs_path` must be absolute. The search skips relative `PATH` entries and any `PATH` entry whose directory or resolved binary lies inside a workspace root. Project files never choose the Emacs binary.
