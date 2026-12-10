@@ -2,6 +2,7 @@
 name = "elsmith"
 version = "0.1.1"
 edition = "2024"
+rust-version = "1.91"
 description = "An Emacs Lisp language server with Lean-verified protocol and editing rules"
 license = "Apache-2.0"
 repository = "https://github.com/conao3/rust-elsmith"
