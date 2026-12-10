@@ -35,7 +35,12 @@ fn warning(lines: &Lines<'_>, range: (usize, usize), code: &str, message: String
     }
 }
 
+const MAX_SYNTAX_DIAGNOSTICS: usize = 100;
+
 fn syntax(node: &Node, start: usize, lines: &Lines<'_>, out: &mut Vec<Diagnostic>) {
+    if out.len() >= MAX_SYNTAX_DIAGNOSTICS {
+        return;
+    }
     if node.error {
         let end = if node.is_token() {
             start + node.len
@@ -45,9 +50,15 @@ fn syntax(node: &Node, start: usize, lines: &Lines<'_>, out: &mut Vec<Diagnostic
         let mut diagnostic = warning(lines, (start, end), "syntax", "Invalid Lisp syntax".into());
         diagnostic.value["severity"] = json!(1);
         out.push(diagnostic);
+        if out.len() >= MAX_SYNTAX_DIAGNOSTICS {
+            return;
+        }
     }
     let mut offset = start;
     for child in &node.children {
+        if out.len() >= MAX_SYNTAX_DIAGNOSTICS {
+            break;
+        }
         syntax(child, offset, lines, out);
         offset += child.len;
     }

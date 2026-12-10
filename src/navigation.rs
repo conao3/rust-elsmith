@@ -44,11 +44,9 @@ impl<'a> Lines<'a> {
         let line = self.line(offset);
         let (start, end) = self.ranges[line];
         let column = offset.clamp(start, end);
-        let chars = self.text[start..column].chars().count();
-        (
-            line,
-            position::offset(self.encoding, &self.text[start..end], chars),
-        )
+        let prefix = &self.text[start..column];
+        let chars = prefix.chars().count();
+        (line, position::offset(self.encoding, prefix, chars))
     }
 
     pub fn line_start(&self, line: usize) -> Option<usize> {
@@ -56,11 +54,7 @@ impl<'a> Lines<'a> {
     }
 
     pub fn position(&self, offset: usize) -> Value {
-        let line = self.line(offset);
-        let (start, end) = self.ranges[line];
-        let column = offset.clamp(start, end);
-        let chars = self.text[start..column].chars().count();
-        let character = position::offset(self.encoding, &self.text[start..end], chars);
+        let (line, character) = self.point(offset);
         json!({"line": line, "character": character})
     }
 
