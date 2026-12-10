@@ -332,3 +332,28 @@ fn navigates_within_a_file_over_stdio() {
     assert_eq!(messages[7]["result"], messages[1]["result"]);
     assert_eq!(messages[8]["result"], Value::Null);
 }
+
+#[test]
+fn deeply_nested_input_does_not_overflow() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("deep.el");
+    fs::write(&file, "(".repeat(1_000_000)).unwrap();
+    let output = binary()
+        .args(["check", "check-file", "--file"])
+        .arg(&file)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "status={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let diagnostics = report["Diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|item| item["Code"] == "syntax"),
+        "{report}"
+    );
+}

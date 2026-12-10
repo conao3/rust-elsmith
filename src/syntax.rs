@@ -551,6 +551,8 @@ fn mark_dots(children: &mut [Node]) {
     }
 }
 
+const MAX_DEPTH: usize = 512;
+
 struct Parser<'a> {
     lexer: Lexer<'a>,
     stack: Vec<Frame>,
@@ -624,17 +626,29 @@ impl Parser<'_> {
         let (kind, end, error) = self.lexer.next(at);
         let token = Node::token(kind, end - at, error);
         if let Some(closer) = kind.closer() {
-            self.stack.push(Frame {
-                kind,
-                children: vec![token],
-                closer: Some(closer),
-            });
+            if self.stack.len() < MAX_DEPTH {
+                self.stack.push(Frame {
+                    kind,
+                    children: vec![token],
+                    closer: Some(closer),
+                });
+            } else {
+                let mut token = token;
+                token.error = true;
+                self.push(token);
+            }
         } else if kind.is_prefix() {
-            self.stack.push(Frame {
-                kind,
-                children: vec![token],
-                closer: None,
-            });
+            if self.stack.len() < MAX_DEPTH {
+                self.stack.push(Frame {
+                    kind,
+                    children: vec![token],
+                    closer: None,
+                });
+            } else {
+                let mut token = token;
+                token.error = true;
+                self.push(token);
+            }
         } else if kind == Kind::Close {
             self.close(token, b')');
         } else if kind == Kind::CloseBracket {
@@ -936,5 +950,16 @@ mod tests {
         assert_eq!(tree.errors(), 0);
         assert_eq!(tree.forms(), 1);
         assert_eq!(tree.reconstruct(&bytes), bytes);
+    }
+
+    #[test]
+    fn deeply_nested_input_round_trips_clones_and_drops() {
+        let text = "(".repeat(1_000_000);
+        let tree = Tree::parse_str(&text);
+        let cloned = tree.clone();
+        assert!(cloned.errors() > 0);
+        assert_eq!(cloned.reconstruct(text.as_bytes()), text.as_bytes());
+        drop(cloned);
+        drop(tree);
     }
 }
