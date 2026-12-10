@@ -165,14 +165,26 @@ impl Server<'_> {
 
     pub(super) fn check_trust(&mut self, log: bool) {
         let old = self.trust.epoch();
+        let old_trusted: Vec<bool> = self
+            .workspaces
+            .iter()
+            .map(|root| self.trust.permits(root, &[]))
+            .collect();
         if log {
             self.refresh_trust();
         } else {
             let _ = self.trust.refresh(self.config_dir.as_deref());
         }
+        let new_trusted: Vec<bool> = self
+            .workspaces
+            .iter()
+            .map(|root| self.trust.permits(root, &[]))
+            .collect();
         if self.trust.epoch() != old {
             self.reload_environment = true;
             self.invalidate_diagnostics();
+        } else if new_trusted != old_trusted {
+            self.reload_environment = true;
         }
     }
 

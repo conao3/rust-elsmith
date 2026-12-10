@@ -42,7 +42,7 @@ pub struct LoadPath {
     pub source: &'static str,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Environment {
     pub root: PathBuf,
     pub load_paths: Vec<LoadPath>,
@@ -213,6 +213,21 @@ fn dir_locals_load_paths(text: &str) -> Vec<String> {
     out
 }
 
+fn parse_version(name: &str) -> Option<Vec<u64>> {
+    let parts: Option<Vec<u64>> = name
+        .split('.')
+        .map(|part| part.parse::<u64>().ok())
+        .collect();
+    parts.filter(|parts| !parts.is_empty())
+}
+
+fn major_minor(version: &str) -> Option<&str> {
+    let mut parts = version.splitn(3, '.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    Some(&version[..major.len() + 1 + minor.len()])
+}
+
 fn package_dirs(root: &Path, dot: &str, version: Option<&str>) -> Vec<PathBuf> {
     let base = root.join(dot);
     let Ok(entries) = fs::read_dir(&base) else {
@@ -222,15 +237,29 @@ fn package_dirs(root: &Path, dot: &str, version: Option<&str>) -> Vec<PathBuf> {
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| path.join("elpa").is_dir())
         .collect();
-    versions.sort();
-    versions.reverse();
-    if let Some(version) = version
-        && let Some(exact) = versions
+    versions.sort_by(|a, b| {
+        let name_a = a.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        let name_b = b.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        parse_version(name_b)
+            .cmp(&parse_version(name_a))
+            .then_with(|| name_b.cmp(name_a))
+    });
+    if let Some(version) = version {
+        let matched = versions
             .iter()
             .find(|path| path.file_name().is_some_and(|name| name == version))
-            .cloned()
-    {
-        versions = vec![exact];
+            .or_else(|| {
+                let short = major_minor(version)?;
+                versions
+                    .iter()
+                    .find(|path| path.file_name().is_some_and(|name| name == short))
+            })
+            .cloned();
+        if let Some(matched) = matched {
+            versions = vec![matched];
+        } else {
+            versions.truncate(1);
+        }
     } else {
         versions.truncate(1);
     }
@@ -451,6 +480,52 @@ mod tests {
                 .load_paths
                 .iter()
                 .any(|entry| entry.source == "EMACSLOADPATH")
+        );
+    }
+
+    #[test]
+    fn package_dirs_uses_numeric_version_fallback_and_major_minor_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".keg/9.9/elpa/a")).unwrap();
+        fs::create_dir_all(root.join(".keg/29.4/elpa/b")).unwrap();
+        fs::write(root.join("Keg"), "(source gnu)\n").unwrap();
+        let user = UserConfig::default();
+        let env = resolve(
+            root,
+            &Inputs {
+                user: &user,
+                emacs_version: None,
+                trusted: false,
+                emacs_load_path: None,
+            },
+        );
+        let real = fs::canonicalize(root).unwrap();
+        assert!(
+            env.load_paths
+                .iter()
+                .any(|entry| entry.path == real.join(".keg/29.4/elpa/b"))
+        );
+        assert!(
+            env.load_paths
+                .iter()
+                .all(|entry| entry.path != real.join(".keg/9.9/elpa/a"))
+        );
+
+        let matched = resolve(
+            root,
+            &Inputs {
+                user: &user,
+                emacs_version: Some("9.9.1"),
+                trusted: false,
+                emacs_load_path: None,
+            },
+        );
+        assert!(
+            matched
+                .load_paths
+                .iter()
+                .any(|entry| entry.path == real.join(".keg/9.9/elpa/a"))
         );
     }
 }

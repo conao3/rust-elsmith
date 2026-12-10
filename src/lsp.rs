@@ -91,6 +91,7 @@ struct Server<'a> {
     cache_dir: Option<PathBuf>,
     catalog: Loader<Option<Catalog>>,
     workspace: Loader<Workspace>,
+    workspace_emacs_version: Option<String>,
     pending_changes: Vec<PathBuf>,
     parsed: ParsedCache,
     semantic: HashMap<String, (String, Vec<u32>)>,
@@ -123,6 +124,7 @@ impl<'a> Server<'a> {
             cache_dir: catalog::cache_dir().ok(),
             catalog: Loader::Idle,
             workspace: Loader::Idle,
+            workspace_emacs_version: None,
             pending_changes: Vec::new(),
             parsed: ParsedCache::default(),
             semantic: HashMap::new(),
@@ -133,15 +135,92 @@ impl<'a> Server<'a> {
         }
     }
 
-    fn start_loaders(&mut self) {
-        let user = match self.config_dir.as_deref().map(UserConfig::load) {
+    fn user_config(&mut self) -> UserConfig {
+        match self.config_dir.as_deref().map(UserConfig::load) {
             Some(Ok(config)) => config,
             Some(Err(err)) => {
                 let _ = writeln!(self.log, "Could not read the user configuration: {err}");
                 UserConfig::default()
             }
             None => UserConfig::default(),
+        }
+    }
+
+    fn catalog_version(&self) -> Option<String> {
+        self.catalog
+            .get()
+            .and_then(|catalog| catalog.as_ref())
+            .map(|catalog| catalog.data.version.clone())
+    }
+
+    fn resolve_environments(
+        &self,
+        user: &UserConfig,
+        emacs_version: Option<&str>,
+    ) -> Vec<project::Environment> {
+        self.workspaces
+            .iter()
+            .map(|root| {
+                let inputs = project::Inputs {
+                    user,
+                    emacs_version,
+                    trusted: self.trust.permits(root, &[]),
+                    emacs_load_path: std::env::var_os("EMACSLOADPATH"),
+                };
+                project::resolve(root, &inputs)
+            })
+            .collect()
+    }
+
+    fn spawn_workspace(
+        &mut self,
+        environments: Vec<project::Environment>,
+        emacs_version: Option<String>,
+    ) {
+        self.workspace_emacs_version = emacs_version;
+        self.workspace = Loader::Running(std::thread::spawn(move || {
+            let workspace = Workspace::build(environments, true);
+            let mut messages = Vec::new();
+            for env in &workspace.environments {
+                for note in &env.notes {
+                    messages.push(format!("{}: {note}", env.root.display()));
+                }
+            }
+            messages.push(format!(
+                "Indexed {} files in {} workspace roots",
+                workspace.len(),
+                workspace.environments.len()
+            ));
+            (workspace, messages)
+        }));
+    }
+
+    fn sync_workspace_emacs_version(&mut self) -> bool {
+        let Some(version) = self.catalog_version() else {
+            return false;
         };
+        if self.workspace_emacs_version.as_deref() == Some(version.as_str())
+            || self.workspace.get().is_none()
+        {
+            return false;
+        }
+        let user = self.user_config();
+        let environments = self.resolve_environments(&user, Some(version.as_str()));
+        if self
+            .workspace
+            .get()
+            .is_some_and(|current| environments == current.environments)
+        {
+            self.workspace_emacs_version = Some(version);
+            return false;
+        }
+        self.spawn_workspace(environments, Some(version));
+        true
+    }
+
+    fn start_loaders(&mut self) {
+        let user = self.user_config();
+        let emacs_version = self.catalog_version();
         let explicit = self.options.emacs.clone();
         let configured = user.emacs_path.clone();
         let roots = self.workspaces.clone();
@@ -177,34 +256,8 @@ impl<'a> Server<'a> {
                 }
             }
         }));
-        let environments: Vec<_> = self
-            .workspaces
-            .iter()
-            .map(|root| {
-                let inputs = project::Inputs {
-                    user: &user,
-                    emacs_version: None,
-                    trusted: self.trust.permits(root, &[]),
-                    emacs_load_path: std::env::var_os("EMACSLOADPATH"),
-                };
-                project::resolve(root, &inputs)
-            })
-            .collect();
-        self.workspace = Loader::Running(std::thread::spawn(move || {
-            let workspace = Workspace::build(environments, true);
-            let mut messages = Vec::new();
-            for env in &workspace.environments {
-                for note in &env.notes {
-                    messages.push(format!("{}: {note}", env.root.display()));
-                }
-            }
-            messages.push(format!(
-                "Indexed {} files in {} workspace roots",
-                workspace.len(),
-                workspace.environments.len()
-            ));
-            (workspace, messages)
-        }));
+        let environments = self.resolve_environments(&user, emacs_version.as_deref());
+        self.spawn_workspace(environments, emacs_version);
     }
 
     fn loaders_ready(&self) -> bool {
@@ -215,12 +268,18 @@ impl<'a> Server<'a> {
         let ready = self.loaders_ready();
         self.catalog.finish(self.log);
         self.workspace.finish(self.log);
+        let version_reloaded = if self.sync_workspace_emacs_version() {
+            self.workspace.finish(self.log);
+            true
+        } else {
+            false
+        };
         if let Some(workspace) = self.workspace.get_mut() {
             for path in self.pending_changes.drain(..) {
                 workspace.mark_changed(path);
             }
             let updated = workspace.refresh();
-            if updated > 0 {
+            if updated > 0 || version_reloaded {
                 self.dependencies_changed();
                 return;
             }
@@ -256,6 +315,8 @@ impl<'a> Server<'a> {
             if std::mem::take(&mut self.reload_environment) {
                 self.start_loaders();
                 self.update_static_diagnostics();
+            } else if self.sync_workspace_emacs_version() {
+                self.dependencies_changed();
             } else {
                 self.ensure_loaded();
             }
@@ -912,5 +973,89 @@ mod tests {
         assert_eq!(response, error(&json!(3), -32800, "Request cancelled"));
         assert!(server.pending.remove(&id).is_none());
         assert!(matches!(server.dispatch(cancel), Dispatch::Continue));
+    }
+
+    #[test]
+    fn catalog_version_re_resolves_project_package_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".eask/29.4/elpa/old-1.0")).unwrap();
+        std::fs::create_dir_all(root.join(".eask/30.1/elpa/new-1.0")).unwrap();
+        std::fs::write(root.join("Eask"), "(package \"demo\" \"1\" \"d\")\n").unwrap();
+
+        let mut log = io::sink();
+        let mut server = Server::new(&mut log, Options::default());
+        server.config_dir = None;
+        server.workspaces = vec![root.clone()];
+        let initial = server.resolve_environments(&UserConfig::default(), None);
+        assert!(
+            initial[0]
+                .load_paths
+                .iter()
+                .any(|entry| entry.path == root.join(".eask/30.1/elpa/new-1.0"))
+        );
+        server.workspace = Loader::Ready(Workspace::build(initial, false));
+        let catalog = Catalog::from_data(
+            PathBuf::from("/usr/bin/emacs"),
+            "test-key".to_owned(),
+            root.join("catalog.json"),
+            catalog::Extracted {
+                schema: catalog::SCHEMA,
+                version: "29.4".to_owned(),
+                lisp_directory: String::new(),
+                data_directory: String::new(),
+                source_directory: None,
+                load_path: Vec::new(),
+                features: Vec::new(),
+                loaded_during_extraction: Vec::new(),
+                functions: Vec::new(),
+                variables: Vec::new(),
+            },
+        );
+        server.catalog = Loader::Ready(Some(catalog));
+
+        server.ensure_loaded();
+
+        let workspace = server.workspace.get().unwrap();
+        assert!(
+            workspace.environments[0]
+                .load_paths
+                .iter()
+                .any(|entry| entry.path == root.join(".eask/29.4/elpa/old-1.0"))
+        );
+        assert!(
+            workspace.environments[0]
+                .load_paths
+                .iter()
+                .all(|entry| entry.path != root.join(".eask/30.1/elpa/new-1.0"))
+        );
+    }
+
+    #[test]
+    fn granting_trust_reloads_project_environment_on_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+
+        let mut log = io::sink();
+        let mut server = Server::new(&mut log, Options::default());
+        server.config_dir = Some(config_dir.path().to_owned());
+        server.workspaces = vec![root.clone()];
+        server.enter(Event::Initialize);
+        server.enter(Event::Initialized);
+        server.catalog = Loader::Ready(None);
+        server.workspace = Loader::Ready(Workspace::build(Vec::new(), false));
+        server.check_trust(false);
+        assert!(!server.trust.permits(&root, &[]));
+        let epoch_before = server.trust.epoch();
+
+        trust::Allowlist::add(config_dir.path(), &root).unwrap();
+        server.tick();
+
+        assert!(server.trust.permits(&root, &[]));
+        assert_eq!(server.trust.epoch(), epoch_before);
+        assert!(!server.reload_environment);
+        assert!(matches!(server.workspace, Loader::Running(_)));
+        server.ensure_loaded();
     }
 }
