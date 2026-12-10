@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -60,15 +61,26 @@ pub fn requires(analysis: &Analysis) -> impl Iterator<Item = &str> {
         .map(|occurrence| occurrence.name.as_str())
 }
 
+#[derive(Default)]
+struct Changes {
+    paths: HashSet<PathBuf>,
+    removed: HashSet<PathBuf>,
+}
+
 pub struct Workspace {
     pub environments: Vec<Environment>,
     files: BTreeMap<PathBuf, FileIndex>,
     unindexed: HashSet<PathBuf>,
     roots: Vec<PathBuf>,
     dependency_dirs: Vec<PathBuf>,
-    watched: HashSet<PathBuf>,
+    watched: HashMap<PathBuf, (u64, u64)>,
     watcher: Option<RecommendedWatcher>,
-    changes: Arc<Mutex<HashSet<PathBuf>>>,
+    changes: Arc<Mutex<Changes>>,
+}
+
+fn dir_id(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    meta.is_dir().then_some((meta.dev(), meta.ino()))
 }
 
 fn is_elisp(path: &Path) -> bool {
@@ -81,15 +93,22 @@ fn is_elisp(path: &Path) -> bool {
 
 impl Workspace {
     pub fn build(environments: Vec<Environment>, watch: bool) -> Self {
-        let changes = Arc::new(Mutex::new(HashSet::new()));
+        let changes = Arc::new(Mutex::new(Changes::default()));
         let watcher = if watch {
             let sink = Arc::clone(&changes);
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 if let Ok(event) = event
                     && !matches!(event.kind, notify::EventKind::Access(_))
-                    && let Ok(mut set) = sink.lock()
+                    && let Ok(mut pending) = sink.lock()
                 {
-                    set.extend(event.paths);
+                    if matches!(
+                        event.kind,
+                        notify::EventKind::Remove(_)
+                            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                    ) {
+                        pending.removed.extend(event.paths.iter().cloned());
+                    }
+                    pending.paths.extend(event.paths);
                 }
             })
             .ok()
@@ -103,7 +122,7 @@ impl Workspace {
             unindexed: HashSet::new(),
             roots,
             dependency_dirs: Vec::new(),
-            watched: HashSet::new(),
+            watched: HashMap::new(),
             watcher,
             changes,
         };
@@ -123,14 +142,44 @@ impl Workspace {
     }
 
     fn watch(&mut self, dir: &Path) {
-        if self.watched.len() >= MAX_WATCHED_DIRS || self.watched.contains(dir) {
+        let Some(id) = dir_id(dir) else {
+            return;
+        };
+        if self.watched.get(dir) == Some(&id) {
+            return;
+        }
+        if self.watched.remove(dir).is_some()
+            && let Some(watcher) = &mut self.watcher
+        {
+            let _ = watcher.unwatch(dir);
+        }
+        if self.watched.len() >= MAX_WATCHED_DIRS {
             return;
         }
         if let Some(watcher) = &mut self.watcher
             && watcher.watch(dir, RecursiveMode::NonRecursive).is_ok()
         {
-            self.watched.insert(dir.to_owned());
+            self.watched.insert(dir.to_owned(), id);
         }
+    }
+
+    fn drop_subtree(&mut self, prefix: &Path) -> usize {
+        let before = self.files.len();
+        self.files.retain(|path, _| !path.starts_with(prefix));
+        self.unindexed.retain(|path| !path.starts_with(prefix));
+        let stale: Vec<PathBuf> = self
+            .watched
+            .keys()
+            .filter(|path| path.starts_with(prefix))
+            .cloned()
+            .collect();
+        for dir in stale {
+            self.watched.remove(&dir);
+            if let Some(watcher) = &mut self.watcher {
+                let _ = watcher.unwatch(&dir);
+            }
+        }
+        before - self.files.len()
     }
 
     fn walk(&mut self, root: &Path, env: usize) {
@@ -197,14 +246,17 @@ impl Workspace {
                 _ => path.clone(),
             }
         });
-        if let Ok(mut set) = self.changes.lock() {
-            set.insert(path);
+        if let Ok(mut pending) = self.changes.lock() {
+            pending.paths.insert(path);
         }
     }
 
     pub fn refresh(&mut self) -> usize {
-        let changed: Vec<PathBuf> = match self.changes.lock() {
-            Ok(mut set) => set.drain().collect(),
+        let (changed, removed): (Vec<PathBuf>, HashSet<PathBuf>) = match self.changes.lock() {
+            Ok(mut pending) => (
+                pending.paths.drain().collect(),
+                std::mem::take(&mut pending.removed),
+            ),
             Err(_) => return 0,
         };
         let mut updated = 0;
@@ -217,16 +269,23 @@ impl Workspace {
                 continue;
             }
             if path.is_dir() {
+                let needs_rewalk =
+                    removed.contains(&path) || self.watched.get(&path) != dir_id(&path).as_ref();
                 if !dependency
-                    && !self.watched.contains(&path)
+                    && needs_rewalk
                     && let Some(env) = self
                         .environments
                         .iter()
                         .position(|env| path.starts_with(&env.root))
                 {
+                    self.drop_subtree(&path);
                     self.walk(&path, env);
                     updated += 1;
                 }
+                continue;
+            }
+            if !path.is_file() {
+                updated += self.drop_subtree(&path);
                 continue;
             }
             if !is_elisp(&path) {
@@ -368,5 +427,55 @@ mod tests {
             workspace.refresh();
         }
         assert_eq!(workspace.len(), 1);
+    }
+
+    #[test]
+    fn refresh_drops_moved_directories_and_rewalks_recreated_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("lisp/sub")).unwrap();
+        fs::write(root.join("lisp/sub/x.el"), "(defun x-fn () 1)\n").unwrap();
+        let env = Environment {
+            root: root.clone(),
+            ..Environment::default()
+        };
+        let mut workspace = Workspace::build(vec![env], true);
+        assert_eq!(workspace.len(), 1);
+
+        fs::rename(root.join("lisp/sub"), root.join("lisp/sub2")).unwrap();
+        workspace.mark_changed(root.join("lisp/sub"));
+        workspace.mark_changed(root.join("lisp/sub2"));
+        assert!(workspace.refresh() > 0);
+        let paths: Vec<String> = workspace
+            .files()
+            .map(|file| file.path.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        assert_eq!(paths, vec!["lisp/sub2/x.el".to_owned()]);
+
+        fs::remove_dir_all(root.join("lisp/sub2")).unwrap();
+        workspace.mark_changed(root.join("lisp/sub2"));
+        assert!(workspace.refresh() > 0);
+        assert!(workspace.is_empty());
+
+        fs::create_dir_all(root.join("lisp/sub2")).unwrap();
+        fs::write(root.join("lisp/sub2/y.el"), "(defun y-fn () 1)\n").unwrap();
+        workspace.mark_changed(root.join("lisp/sub2"));
+        assert!(workspace.refresh() > 0);
+        let paths: Vec<String> = workspace
+            .files()
+            .map(|file| file.path.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        assert_eq!(paths, vec!["lisp/sub2/y.el".to_owned()]);
+
+        fs::remove_dir_all(root.join("lisp/sub2")).unwrap();
+        fs::create_dir_all(root.join("lisp/sub2")).unwrap();
+        fs::write(root.join("lisp/sub2/z.el"), "(defun z-fn () 1)\n").unwrap();
+        workspace.mark_changed(root.join("lisp/sub2"));
+        assert!(workspace.refresh() > 0);
+        let paths: Vec<String> = workspace
+            .files()
+            .map(|file| file.path.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        assert_eq!(paths, vec!["lisp/sub2/z.el".to_owned()]);
     }
 }
