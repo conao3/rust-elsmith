@@ -8,7 +8,7 @@
   <a href="https://crates.io/crates/elsmith"><img src="https://img.shields.io/crates/v/elsmith" alt="crates.io"></a>
   <a href="https://github.com/conao3/rust-elsmith/releases"><img src="https://img.shields.io/github/v/release/conao3/rust-elsmith" alt="GitHub release"></a>
   <a href="https://github.com/conao3/rust-elsmith/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-elsmith/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-elsmith" alt="License: Apache-2.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-elsmith" alt="License: GPL-3.0-or-later"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-edition%202024-orange" alt="Rust edition 2024"></a>
   <a href="audit/lean-toolchain"><img src="https://img.shields.io/badge/Lean-v4.35.0-blue" alt="Lean v4.35.0"></a>
   <a href="https://github.com/conao3/rust-elsmith/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-elsmith?style=flat" alt="GitHub stars"></a>

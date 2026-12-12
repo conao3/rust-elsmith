@@ -33,7 +33,7 @@
             cargoLock.lockFile = ./Cargo.lock;
             meta = {
               mainProgram = "elsmith";
-              license = pkgs.lib.licenses.asl20;
+              license = pkgs.lib.licenses.gpl3Plus;
               platforms = pkgs.lib.platforms.unix;
             };
           };
