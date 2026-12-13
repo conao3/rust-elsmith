@@ -762,6 +762,9 @@ pub(crate) fn check(view: View<'_>, views: &[View<'_>], forms: &[Form]) -> Vec<F
     // `if-let*` or `setq-local`, have no occurrence for their head.
     let mut function_starts = None;
     for &(start, end) in &analysis.heads {
+        if analysis.uncertain_heads.contains(&start) {
+            continue;
+        }
         let Some(name) = fast_name(&view.text[start..end], &analysis.shorthands) else {
             continue;
         };
@@ -1009,20 +1012,28 @@ mod tests {
     #[test]
     fn special_heads_without_occurrences_are_reported() {
         assert_eq!(report("(if-let* ((a 1)) a)"), Vec::<String>::new());
-        let text = format!("{}(if-let* ((a 1)) a)", header(r#"((emacs "25.1"))"#));
-        let tree = Tree::parse_str(&text);
-        let analysis = analyze(&text, &tree);
-        let view = View {
-            uri: "file:///tmp/x.el",
-            text: &text,
-            tree: &tree,
-            analysis: &analysis,
+        let messages = |body: &str| {
+            let text = format!("{}{body}", header(r#"((emacs "25.1"))"#));
+            let tree = Tree::parse_str(&text);
+            let analysis = analyze(&text, &tree);
+            let view = View {
+                uri: "file:///tmp/x.el",
+                text: &text,
+                tree: &tree,
+                analysis: &analysis,
+            };
+            check(view, &[], &forms(&tree))
+                .into_iter()
+                .map(|finding| finding.message)
+                .collect::<Vec<_>>()
         };
-        let findings = check(view, &[], &forms(&tree));
-        assert_eq!(findings.len(), 1);
         assert_eq!(
-            findings[0].message,
-            "`if-let*` needs Emacs 26.1, but Package-Requires declares 25.1"
+            messages("(if-let* ((a 1)) a)"),
+            ["`if-let*` needs Emacs 26.1, but Package-Requires declares 25.1"]
+        );
+        assert!(
+            messages("(defmacro x-m (&rest body) `(progn ,@body)) (x-m (if-let* ((a 1)) a))")
+                .is_empty()
         );
     }
 

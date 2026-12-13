@@ -258,6 +258,7 @@ pub struct Analysis {
     pub(crate) keyword_binders: HashSet<usize>,
     pub(crate) opaque: Vec<(usize, usize)>,
     pub(crate) local_functions: Vec<LocalFunction>,
+    pub(crate) uncertain_heads: Vec<usize>,
 }
 
 pub fn shorthands(text: &str) -> Vec<(String, String)> {
@@ -952,6 +953,9 @@ impl<'a> Walker<'a> {
         let saved = std::mem::replace(&mut self.range, form.range());
         let (start, end) = first.range();
         self.out.heads.push((start, end));
+        if !self.certain {
+            self.out.uncertain_heads.push(start);
+        }
         self.dispatch(&head, first, items);
         self.range = saved;
     }
