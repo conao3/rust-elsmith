@@ -136,6 +136,9 @@ impl Report {
 
     pub fn diagnostics(self, text: &str, encoding: Encoding) -> Vec<Value> {
         let lines = Lines::new(text, encoding);
+        // The static `emacs-version-requirement` check replaces package-lint's
+        // version findings for files with their own `emacs` requirement.
+        let static_versions = crate::emacs_version::package_requires(text).is_some();
         let offsets: Vec<_> = text
             .char_indices()
             .filter_map(|(offset, c)| {
@@ -146,7 +149,10 @@ impl Report {
         self.byte_compile
             .into_iter()
             .chain(self.checkdoc)
-            .chain(self.package_lint.findings)
+            .chain(self.package_lint.findings.into_iter().filter(|finding| {
+                !(static_versions
+                    && crate::emacs_version::package_lint_version_message(&finding.message))
+            }))
             .filter_map(|finding| {
                 let start = *offsets.get(finding.start)?;
                 let end = *offsets.get(

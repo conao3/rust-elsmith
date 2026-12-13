@@ -18,6 +18,7 @@ Elsmith is an Emacs Lisp language server. The executable synchronizes text over 
 - Use push diagnostics for clients without pull support. Cleared push findings require an empty array. Send pull refresh requests only when the client declares refresh support.
 - Start the Emacs diagnostic and macro expansion jobs only for allowlisted workspace roots and resolved dependency targets. Defer jobs while imported buffers differ from disk. Run one job at a time with a ten-second deadline.
 - Use structured Emacs callbacks and a fresh temporary source snapshot. Keep compiled files out of the workspace, disable Checkdoc autofixes and distinguish package-lint availability from its findings.
+- `emacs-version-requirement` reads `Package-Requires` like `lm-package-requires` and compares free, certain references with the tables that `build.rs` compiles from `data/package-lint/` (package-lint, GPL-3.0-or-later). Keep the tables out of run-time parsing and keep the no-header path cheap. While the check is active, drop package-lint's "You should depend on (emacs ...) if you need `NAME'." findings so the same finding is not shown twice.
 - Offer only exact, validated quick fixes. Adding or moving a `lexical-binding` cookie changes how the file runs and belongs to an explicit refactor.
 
 ## Lean proofs

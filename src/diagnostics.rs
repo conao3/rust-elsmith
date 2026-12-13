@@ -342,6 +342,14 @@ pub(crate) fn collect<'a>(world: &World<'a>, view: View<'a>) -> (Vec<Diagnostic>
             ));
         }
     }
+    for finding in crate::emacs_version::check(view, &views, &all) {
+        out.push(warning(
+            &lines,
+            (finding.start, finding.end),
+            "emacs-version-requirement",
+            finding.message,
+        ));
+    }
     out.sort_by_key(|item| {
         let start = &item.value["range"]["start"];
         (start["line"].as_u64(), start["character"].as_u64())

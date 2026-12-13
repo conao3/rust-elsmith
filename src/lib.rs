@@ -6,6 +6,7 @@ mod diagnostic_generation;
 mod diagnostics;
 pub mod document;
 pub mod elisp_header;
+mod emacs_version;
 mod formatting;
 pub mod intel;
 pub mod lifecycle;
