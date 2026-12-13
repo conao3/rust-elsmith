@@ -64,7 +64,7 @@ pub fn requires(analysis: &Analysis) -> impl Iterator<Item = &str> {
 #[derive(Default)]
 struct Changes {
     paths: HashSet<PathBuf>,
-    removed: HashSet<PathBuf>,
+    rewalk: HashSet<PathBuf>,
 }
 
 pub struct Workspace {
@@ -106,7 +106,7 @@ impl Workspace {
                         notify::EventKind::Remove(_)
                             | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
                     ) {
-                        pending.removed.extend(event.paths.iter().cloned());
+                        pending.rewalk.extend(event.paths.iter().cloned());
                     }
                     pending.paths.extend(event.paths);
                 }
@@ -223,6 +223,10 @@ impl Workspace {
             return;
         }
         self.dependency_dirs.push(dir.to_owned());
+        self.load_dependency(dir, entries);
+    }
+
+    fn load_dependency(&mut self, dir: &Path, entries: fs::ReadDir) {
         self.watch(dir);
         for entry in entries.flatten() {
             let path = entry.path();
@@ -247,15 +251,16 @@ impl Workspace {
             }
         });
         if let Ok(mut pending) = self.changes.lock() {
+            pending.rewalk.insert(path.clone());
             pending.paths.insert(path);
         }
     }
 
     pub fn refresh(&mut self) -> usize {
-        let (changed, removed): (Vec<PathBuf>, HashSet<PathBuf>) = match self.changes.lock() {
+        let (changed, rewalk): (Vec<PathBuf>, HashSet<PathBuf>) = match self.changes.lock() {
             Ok(mut pending) => (
                 pending.paths.drain().collect(),
-                std::mem::take(&mut pending.removed),
+                std::mem::take(&mut pending.rewalk),
             ),
             Err(_) => return 0,
         };
@@ -270,7 +275,7 @@ impl Workspace {
             }
             if path.is_dir() {
                 let needs_rewalk =
-                    removed.contains(&path) || self.watched.get(&path) != dir_id(&path).as_ref();
+                    rewalk.contains(&path) || self.watched.get(&path) != dir_id(&path).as_ref();
                 if !dependency
                     && needs_rewalk
                     && let Some(env) = self
@@ -279,7 +284,20 @@ impl Workspace {
                         .position(|env| path.starts_with(&env.root))
                 {
                     self.drop_subtree(&path);
-                    self.walk(&path, env);
+                    if !self.dependency_dirs.iter().any(|dir| path.starts_with(dir)) {
+                        self.walk(&path, env);
+                    }
+                    let nested: Vec<PathBuf> = self
+                        .dependency_dirs
+                        .iter()
+                        .filter(|dir| dir.starts_with(&path))
+                        .cloned()
+                        .collect();
+                    for dir in nested {
+                        if let Ok(entries) = fs::read_dir(&dir) {
+                            self.load_dependency(&dir, entries);
+                        }
+                    }
                     updated += 1;
                 }
                 continue;
@@ -477,5 +495,80 @@ mod tests {
             .map(|file| file.path.strip_prefix(&root).unwrap().display().to_string())
             .collect();
         assert_eq!(paths, vec!["lisp/sub2/z.el".to_owned()]);
+    }
+
+    #[test]
+    fn refresh_rewalks_marked_directory_recreated_with_same_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let sub = root.join("lisp/sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("x.el"), "(defun x-fn () 1)\n").unwrap();
+        let env = Environment {
+            root: root.clone(),
+            ..Environment::default()
+        };
+        let mut workspace = Workspace::build(vec![env], true);
+        workspace.changes = Arc::new(Mutex::new(Changes::default()));
+        assert_eq!(workspace.len(), 1);
+
+        fs::remove_dir_all(&sub).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("z.el"), "(defun z-fn () 1)\n").unwrap();
+        workspace.watched.insert(sub.clone(), dir_id(&sub).unwrap());
+        workspace.mark_changed(sub.clone());
+        assert_eq!(workspace.refresh(), 1);
+        let paths: Vec<String> = workspace
+            .files()
+            .map(|file| file.path.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        assert_eq!(paths, vec!["lisp/sub/z.el".to_owned()]);
+    }
+
+    #[test]
+    fn refresh_keeps_dependencies_when_marked_directories_rewalk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let dep = root.join(".keg/31.1/elpa/dep-1.0");
+        fs::create_dir_all(root.join("lisp")).unwrap();
+        fs::create_dir_all(&dep).unwrap();
+        fs::write(root.join(".gitignore"), ".keg/\n").unwrap();
+        fs::write(root.join("lisp/a.el"), "(defun a-one () 1)\n").unwrap();
+        fs::write(dep.join("dep.el"), "(defun dep-one () 1)\n").unwrap();
+        let env = Environment {
+            root: root.clone(),
+            load_paths: vec![LoadPath {
+                path: dep.clone(),
+                source: "Keg",
+            }],
+            ignored: Vec::new(),
+            notes: Vec::new(),
+        };
+        let mut workspace = Workspace::build(vec![env], true);
+        workspace.changes = Arc::new(Mutex::new(Changes::default()));
+        let indexed = |workspace: &Workspace| {
+            let mut names: Vec<(String, bool)> = workspace
+                .files()
+                .map(|file| {
+                    (
+                        file.path.strip_prefix(&root).unwrap().display().to_string(),
+                        file.dependency,
+                    )
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        let expected = vec![
+            (".keg/31.1/elpa/dep-1.0/dep.el".to_owned(), true),
+            ("lisp/a.el".to_owned(), false),
+        ];
+        assert_eq!(indexed(&workspace), expected);
+        for marked in [root.clone(), dep.clone()] {
+            workspace.mark_changed(marked);
+            assert_eq!(workspace.refresh(), 1);
+            assert_eq!(indexed(&workspace), expected);
+            assert_eq!(workspace.watched.get(&dep), dir_id(&dep).as_ref());
+        }
     }
 }
