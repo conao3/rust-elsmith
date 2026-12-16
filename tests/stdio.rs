@@ -334,6 +334,54 @@ fn navigates_within_a_file_over_stdio() {
 }
 
 #[test]
+fn file_check_accepts_stdin_and_optionally_fails_at_a_diagnostic_threshold() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = |input: &[u8], args: &[&str]| {
+        let mut child = binary()
+            .args(["check", "check-file", "--file", "-"])
+            .args(args)
+            .env("PATH", "")
+            .env("ELSMITH_CONFIG_DIR", temp.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let warning = b";; -*- lexical-binding: t; -*-\r\n(let ((unused 1)) nil)\r\n";
+    let default = run(warning, &[]);
+    assert_eq!(default.status.code(), Some(0));
+    let report = serde_json::from_slice::<Value>(&default.stdout).unwrap();
+    assert_eq!(report["File"], "-");
+    assert_eq!(report["LexicalBinding"], true);
+    assert_eq!(report["Lines"], 2);
+    assert_eq!(report["Bytes"], warning.len());
+    assert_eq!(report["Diagnostics"][0]["Code"], "unused-local");
+    assert_eq!(report["Diagnostics"][0]["Line"], 1);
+
+    for (threshold, code) in [("error", 0), ("warning", 1)] {
+        let output = run(warning, &["--fail-on", threshold]);
+        assert_eq!(output.status.code(), Some(code));
+        assert_eq!(output.stdout, default.stdout);
+        assert!(output.stderr.is_empty());
+    }
+    let syntax_error = run(b"(", &["--fail-on", "error"]);
+    assert_eq!(syntax_error.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&syntax_error.stdout).unwrap()["Diagnostics"][0]["Code"],
+        "syntax"
+    );
+    let clean = run(b"nil", &["--fail-on", "warning"]);
+    assert_eq!(clean.status.code(), Some(0));
+    let invalid = run(&[0xff], &["--fail-on", "error"]);
+    assert_eq!(invalid.status.code(), Some(254));
+    assert!(invalid.stdout.is_empty());
+}
+
+#[test]
 fn deeply_nested_input_does_not_overflow() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("deep.el");

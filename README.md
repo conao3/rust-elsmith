@@ -30,7 +30,7 @@ Elsmith parses Emacs Lisp into a lossless syntax tree, resolves Lisp-2 bindings 
 
 | Feature | What Elsmith supplies |
 | --- | --- |
-| Navigation | Definitions, declarations and references across open buffers, indexed files and the Emacs catalog. Open buffers take priority over disk. Document symbols, highlights, folding ranges and selection ranges work within a file. |
+| Navigation | Definitions, declarations and references across open buffers, indexed files and the Emacs catalog. Open buffers take priority over disk. Document symbols, highlights, folding ranges and selection ranges work within a file. Top-level outline headings and comment folds use actual Lisp comments, not comment-like lines inside strings. |
 | Completion and help | Context-aware completion, hover with argument lists and docstrings, and signature help for `&optional`, `&rest` and `&key`. Completion resolve can add a missing `require` when the client declares support for `additionalTextEdits`. |
 | Semantic display | Full, delta and range semantic tokens based on Emacs 31.1 `elisp-scope`, parameter-name inlay hints and workspace symbol search. |
 | Diagnostics and fixes | Static findings during edits, push or pull delivery, and exact quick fixes. Trusted workspaces also get Emacs byte-compile, Checkdoc, optional package-lint and explicit macro expansion. |
@@ -91,7 +91,7 @@ Point your editor at `elsmith server run-server`. The server reserves stdout for
 
 ```text
 elsmith server run-server [--emacs PATH] [--log-file PATH]
-elsmith check check-file --file PATH [--emacs PATH]
+elsmith check check-file --file PATH|- [--emacs PATH] [--fail-on error|warning]
 elsmith catalog build-catalog [--emacs PATH] [--force]
 elsmith catalog show-catalog [--emacs PATH]
 elsmith trust list-roots
@@ -102,6 +102,8 @@ elsmith trust remove-root --path DIR
 Use `--output json|text|table` for CLI reports. JSON is the default. `--debug` logs to stderr when no server log file is selected. `--version` prints the version, and a trailing `help` shows command help.
 
 `check-file` reports `File`, `LexicalBinding`, `Lines`, `Bytes` and `Diagnostics`. `LexicalBinding` follows the cookie scanner of Emacs 31.1 `load`. The cookie must sit in a comment on the first line, or on the second line after a shebang. `nil` gives `false`, any other value gives `true`, and a missing cookie gives `null`. A `Local Variables:` entry for this setting produces a warning. `Diagnostics` contains the static findings with zero-based UTF-16 positions. Symbol checks also use the cached Emacs catalog when available.
+
+Use `--file -` to check UTF-8 from standard input; the report uses `-` as the file name. By default, findings do not affect the exit status. For CI, `--fail-on error` returns 1 for any error, and `--fail-on warning` returns 1 for any warning or error. The report is printed in either case.
 
 `build-catalog` and `show-catalog` report the Emacs path, version, cache file, standard library cache directory and the number of functions, primitives, special forms, macros, autoloads, variables, features and libraries. `build-catalog` also reports whether it reused the cache and how long it took. `show-catalog` exits with 254 when no catalog is cached.
 

@@ -77,10 +77,14 @@ enum Server {
 #[command(disable_help_subcommand = true)]
 enum Check {
     CheckFile {
+        /// Read PATH, or use - for standard input.
         #[arg(long, value_name = "PATH")]
         file: PathBuf,
         #[arg(long, value_name = "PATH")]
         emacs: Option<PathBuf>,
+        /// Print the report and exit 1 if diagnostics meet this severity.
+        #[arg(long, value_enum)]
+        fail_on: Option<CheckFailure>,
     },
 }
 
@@ -98,8 +102,30 @@ enum Trust {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum CheckFailure {
+    Error,
+    Warning,
+}
+
+impl CheckFailure {
+    fn matches(self, diagnostics: &Value) -> bool {
+        diagnostics.as_array().is_some_and(|items| {
+            items.iter().any(|item| match item["Severity"].as_str() {
+                Some("error") => true,
+                Some("warning") => matches!(self, Self::Warning),
+                _ => false,
+            })
+        })
+    }
+}
+
 fn check_file(path: &Path, emacs: Option<&Path>) -> io::Result<Value> {
-    let text = fs::read_to_string(path)?;
+    let text = if path == Path::new("-") {
+        io::read_to_string(io::stdin().lock())?
+    } else {
+        fs::read_to_string(path)?
+    };
     let catalog = match locate(emacs) {
         Ok(path) => catalog::cache_dir()
             .ok()
@@ -228,6 +254,7 @@ fn classify_cli_error(error: io::Error) -> (u8, io::Error) {
 }
 
 fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
+    let mut exit_code = 0;
     let value = match cli.command {
         Command::Server(Server::RunServer { emacs, log_file }) => {
             let mut log: Box<dyn Write> = match log_file {
@@ -250,8 +277,16 @@ fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
             .map_err(|err| (255, err))?;
             return Ok(result as u8);
         }
-        Command::Check(Check::CheckFile { file, emacs }) => {
-            check_file(&file, emacs.as_deref()).map_err(classify_cli_error)?
+        Command::Check(Check::CheckFile {
+            file,
+            emacs,
+            fail_on,
+        }) => {
+            let report = check_file(&file, emacs.as_deref()).map_err(classify_cli_error)?;
+            if fail_on.is_some_and(|threshold| threshold.matches(&report["Diagnostics"])) {
+                exit_code = 1;
+            }
+            report
         }
         Command::Catalog(command) => catalog_command(command).map_err(classify_cli_error)?,
         Command::Trust(action) => {
@@ -266,7 +301,7 @@ fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
         }
     };
     display(cli.output, value).map_err(|err| (255, err))?;
-    Ok(0)
+    Ok(exit_code)
 }
 
 fn main() -> ExitCode {
