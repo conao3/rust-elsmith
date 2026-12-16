@@ -222,57 +222,67 @@ pub fn symbol_kind(definition: &Definition) -> u32 {
     }
 }
 
-pub struct Section {
-    pub level: usize,
-    pub name: String,
-    pub line_start: usize,
-    pub line_end: usize,
+struct Section<'a> {
+    level: usize,
+    name: &'a str,
+    line_start: usize,
+    line_end: usize,
+    end: usize,
 }
 
-pub fn sections(text: &str) -> Vec<Section> {
-    let mut out: Vec<Section> = Vec::new();
+fn sections<'a>(tree: &Tree, text: &'a str) -> Vec<Section<'a>> {
+    let mut sections: Vec<Section<'_>> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let file_end = text.trim_end().len();
     let mut offset = 0;
-    for (index, line) in text.split_inclusive('\n').enumerate() {
+    for node in &tree.root.children {
         let start = offset;
-        offset += line.len();
-        let body = line.trim_end_matches(['\n', '\r']);
+        offset += node.len;
+        if node.kind != Kind::Comment || start == 0 || text.as_bytes()[start - 1] != b'\n' {
+            continue;
+        }
+        let body = text[start..offset].trim_end_matches('\r');
         let semis = body.bytes().take_while(|byte| *byte == b';').count();
-        if semis < 3 || body[semis..].starts_with("###") || index == 0 {
+        if semis < 3 || body[semis..].starts_with("###") {
             continue;
         }
         let name = body[semis..].trim();
         if name.is_empty() || name.ends_with("ends here") {
             continue;
         }
-        out.push(Section {
-            level: semis - 2,
-            name: name.to_owned(),
+        let level = semis - 2;
+        let end = text[..start].trim_end().len();
+        while let Some(&index) = open.last()
+            && sections[index].level >= level
+        {
+            sections[index].end = end;
+            open.pop();
+        }
+        open.push(sections.len());
+        sections.push(Section {
+            level,
+            name,
             line_start: start,
             line_end: start + body.len(),
+            end: file_end,
         });
     }
-    out
+    sections
 }
 
-pub fn document_symbols(text: &str, lines: &Lines, analysis: &Analysis) -> Value {
-    let section_list = sections(text);
-    let mut items: Vec<Item> = Vec::new();
-    for (index, section) in section_list.iter().enumerate() {
-        let end = section_list[index + 1..]
-            .iter()
-            .find(|next| next.level <= section.level)
-            .map_or(text.len(), |next| next.line_start);
-        let end = text[..end].trim_end().len().max(section.line_end);
-        items.push(Item {
-            name: section.name.clone(),
+pub fn document_symbols(tree: &Tree, lines: &Lines, analysis: &Analysis) -> Value {
+    let mut items: Vec<Item> = sections(tree, lines.text)
+        .into_iter()
+        .map(|section| Item {
+            name: section.name.to_owned(),
             detail: String::new(),
             kind: 15,
-            range: (section.line_start, end),
+            range: (section.line_start, section.end.max(section.line_end)),
             selection: (section.line_start, section.line_end),
             level: section.level,
             children: Vec::new(),
-        });
-    }
+        })
+        .collect();
     let mut definitions: Vec<&Definition> = analysis
         .definitions
         .iter()
@@ -327,67 +337,62 @@ pub fn document_symbols(text: &str, lines: &Lines, analysis: &Analysis) -> Value
     Value::Array(roots.iter().map(|item| item.json(lines)).collect())
 }
 
+type Fold = (usize, usize, Option<&'static str>);
+
 fn collect_folds(
     node: &Node,
     offset: usize,
     lines: &Lines,
-    out: &mut Vec<(usize, usize, Option<&'static str>)>,
+    folds: &mut Vec<Fold>,
+    comments: &mut Vec<usize>,
 ) {
     let mut at = offset;
     for child in &node.children {
-        if matches!(child.kind, Kind::List | Kind::Vector | Kind::Prefixed) {
-            if child.kind != Kind::Prefixed {
-                let first = lines.line(at);
-                let last = lines.line(at + child.len.saturating_sub(1));
-                if first < last {
-                    out.push((first, last, None));
+        match child.kind {
+            Kind::List | Kind::Vector | Kind::Prefixed => {
+                if child.kind != Kind::Prefixed {
+                    let first = lines.line(at);
+                    let last = lines.line(at + child.len.saturating_sub(1));
+                    if first < last {
+                        folds.push((first, last, None));
+                    }
+                }
+                collect_folds(child, at, lines, folds, comments);
+            }
+            Kind::Comment => {
+                let line = lines.line(at);
+                if lines.text[lines.ranges[line].0..at].trim().is_empty() {
+                    comments.push(line);
                 }
             }
-            collect_folds(child, at, lines, out);
+            _ => {}
         }
         at += child.len;
     }
 }
 
-pub fn folding_ranges(text: &str, tree: &Tree, lines: &Lines) -> Value {
+pub fn folding_ranges(tree: &Tree, lines: &Lines) -> Value {
     let mut folds = Vec::new();
-    collect_folds(&tree.root, 0, lines, &mut folds);
-    let mut block: Option<(usize, usize)> = None;
-    let mut offset = 0;
-    let mut comment_blocks = Vec::new();
-    for (index, line) in text.split_inclusive('\n').enumerate() {
-        let comment = line.trim_start().starts_with(';');
-        offset += line.len();
-        block = match (block, comment) {
-            (Some((start, _)), true) => Some((start, index)),
-            (None, true) => Some((index, index)),
-            (Some(range), false) => {
-                comment_blocks.push(range);
-                None
-            }
-            (None, false) => None,
-        };
-    }
-    let _ = offset;
-    comment_blocks.extend(block);
-    for (start, end) in comment_blocks {
-        if start < end {
-            folds.push((start, end, Some("comment")));
+    let mut comments = Vec::new();
+    collect_folds(&tree.root, 0, lines, &mut folds, &mut comments);
+    let mut comments = comments.into_iter().peekable();
+    while let Some(first) = comments.next() {
+        let mut last = first;
+        while comments.next_if_eq(&(last + 1)).is_some() {
+            last += 1;
+        }
+        if first < last {
+            folds.push((first, last, Some("comment")));
         }
     }
-    let section_list = sections(text);
-    for (index, section) in section_list.iter().enumerate() {
-        let end = section_list[index + 1..]
-            .iter()
-            .find(|next| next.level <= section.level)
-            .map_or(text.len(), |next| next.line_start);
+    for section in sections(tree, lines.text) {
         let first = lines.line(section.line_start);
-        let last = lines.line(text[..end].trim_end().len());
+        let last = lines.line(section.end);
         if first < last {
             folds.push((first, last, Some("region")));
         }
     }
-    folds.sort();
+    folds.sort_by_key(|&(start, end, kind)| (start, end, kind.is_none(), kind));
     folds.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
     Value::Array(
         folds
@@ -516,10 +521,55 @@ mod tests {
     }
 
     #[test]
+    fn only_real_comments_make_folds_and_only_top_level_headings_make_sections() {
+        let text = concat!(
+            ";;; outline.el --- Outline\r\n",
+            ";;; Parent\r\n",
+            "(defun demo ()\r\n",
+            "  \"Example 😀\r\n",
+            ";;; Not a section\r\n",
+            ";;;; Nor a comment\"\r\n",
+            ";;; A real comment inside the function\r\n",
+            "  ;; Still a comment\r\n",
+            "  nil)\r\n",
+            ";;;; Child\r\n",
+            "; near child\r\n",
+            "(defconst demo-value 1)\r\n",
+            "\r\n",
+            ";;; Sibling\r\n",
+            "t\r\n",
+        );
+        let tree = Tree::parse_str(text);
+        let lines = Lines::new(text, Encoding::Utf16);
+        let symbols = document_symbols(&tree, &lines, &analyze(text, &tree));
+        assert_eq!(symbols.as_array().unwrap().len(), 2);
+        assert_eq!(symbols[0]["name"], "Parent");
+        assert_eq!(symbols[0]["children"][0]["name"], "demo");
+        assert_eq!(symbols[0]["children"][1]["name"], "Child");
+        assert_eq!(
+            symbols[0]["children"][1]["children"][0]["name"],
+            "demo-value"
+        );
+        assert_eq!(symbols[1]["name"], "Sibling");
+        assert_eq!(
+            folding_ranges(&tree, &lines),
+            json!([
+                {"startLine": 0, "endLine": 1, "kind": "comment"},
+                {"startLine": 1, "endLine": 11, "kind": "region"},
+                {"startLine": 2, "endLine": 8},
+                {"startLine": 6, "endLine": 7, "kind": "comment"},
+                {"startLine": 9, "endLine": 10, "kind": "comment"},
+                {"startLine": 9, "endLine": 11, "kind": "region"},
+                {"startLine": 13, "endLine": 14, "kind": "region"},
+            ])
+        );
+    }
+
+    #[test]
     fn symbols_folds_and_selections_are_nested() {
         let (tree, analysis) = setup();
         let lines = Lines::new(TEXT, Encoding::Utf16);
-        let symbols = document_symbols(TEXT, &lines, &analysis);
+        let symbols = document_symbols(&tree, &lines, &analysis);
         assert_eq!(symbols[0]["name"], "Code:");
         let children: Vec<_> = symbols[0]["children"]
             .as_array()
@@ -528,7 +578,7 @@ mod tests {
             .map(|child| child["name"].as_str().unwrap())
             .collect();
         assert_eq!(children, vec!["demo-greet", "demo-count"]);
-        let folds = folding_ranges(TEXT, &tree, &lines);
+        let folds = folding_ranges(&tree, &lines);
         assert!(
             folds
                 .as_array()

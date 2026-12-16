@@ -540,7 +540,7 @@ impl<'a> Server<'a> {
         let analysis = || document.analysis();
         Ok(match method {
             "textDocument/documentSymbol" => {
-                navigation::document_symbols(&document.text, &lines, analysis())
+                navigation::document_symbols(&document.tree, &lines, analysis())
             }
             "textDocument/definition" => {
                 navigation::definition(uri, &lines, analysis(), position()?, false)
@@ -558,9 +558,7 @@ impl<'a> Server<'a> {
             "textDocument/documentHighlight" => {
                 navigation::highlight(&lines, analysis(), position()?)
             }
-            "textDocument/foldingRange" => {
-                navigation::folding_ranges(&document.text, &document.tree, &lines)
-            }
+            "textDocument/foldingRange" => navigation::folding_ranges(&document.tree, &lines),
             _ => {
                 let positions: Vec<Position> = params
                     .get("positions")
