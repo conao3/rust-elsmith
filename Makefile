@@ -14,6 +14,7 @@ check:
 	nix fmt -- --ci
 	cargo clippy --all-targets -- -D warnings
 	lake -d lean build --wfail
+	leankeel --output text source check-source --config leankeel.toml --paths lean/LeanRustGen/Embed/elsmith
 	git diff --exit-code -- .leanfran lean
 	@test -z "$$(git ls-files --others --exclude-standard -- .leanfran lean)"
 	lisp="$(EMACS_LISP)" && test -d "$$lisp" && ELSMITH_EMACS_LISP="$$lisp" cargo test

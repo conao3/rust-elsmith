@@ -43,7 +43,7 @@ The position and replacement proofs adapt the structural models from [lsp-touchs
 
 ## Mutation audit
 
-`audit/Audit/` runs `#assay` for every generated function called by Rust and for the helpers of the cookie scanner, the rename check and the active parameter. The audit uses Lean 4.35.0 and the locked leanassay revision. `lake -d audit build --wfail` treats audit warnings as failures. Equivalent mutants are based on the inputs tested.
+`audit/Audit/` runs `#assay` for every generated function called by Rust and for the helpers of the cookie scanner, the rename check and the active parameter. The audit uses Lean 4.35.0 and [leanassay](https://github.com/conao3/lean-leanassay/tree/bec28b8c18267608db23af7d22b989170011a2d2). `make audit` runs Lake with `--wfail` and requires zero warnings, holes, untested mutants and timeouts. Equivalent mutants are based on the inputs tested.
 
 | Function | Mutants | Killed | Holes | Equivalent | Untyped |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -56,7 +56,7 @@ The position and replacement proofs adapt the structural models from [lsp-touchs
 | `negotiateSession` | 1 | 1 | 0 | 0 | 0 |
 | `parseLexicalCookie` | 1 | 1 | 0 | 0 | 0 |
 | `scanLoop` | 13 | 10 | 0 | 0 | 3 |
-| `feed` | 90 | 61 | 0 | 1 | 28 |
+| `feed` | 90 | 62 | 0 | 0 | 28 |
 | `readName` | 9 | 9 | 0 | 0 | 0 |
 | `readValue` | 14 | 13 | 0 | 0 | 1 |
 | `verdict` | 9 | 9 | 0 | 0 | 0 |
@@ -76,7 +76,7 @@ Every function has zero untested and zero timed-out mutants. Untyped mutants are
 ## Verification
 
 - `nix fmt -- --ci` checks formatting.
-- `nix develop --command make check` runs format, lint, Lean proofs, generated-file checks and Rust tests. The tests include the Emacs 31.1 `lisp/` corpus and a catalog built from the devShell Emacs, so run them in the devShell. Tests with a fake Emacs installation cover an `.el.gz` library and installed and missing C sources, and another test runs with no Emacs at all.
+- `nix develop --command make check` runs format, lint, the Lean proof build, leankeel proof hygiene for `lean/LeanRustGen/Embed/elsmith` using `leankeel.toml`, generated-file checks and Rust tests. The tests include the Emacs 31.1 `lisp/` corpus and a catalog built from the devShell Emacs, so run them in the devShell. Tests with a fake Emacs installation cover an `.el.gz` library and installed and missing C sources, and another test runs with no Emacs at all.
 - `nix develop --command make corpus` prints the corpus statistics: lossless files, error nodes, form-count mismatches against Emacs `read`, incremental edits and analysis counts.
 - `nix develop --command make lexical-oracle` regenerates the expected cookies of `tests/fixtures/lexical/` with Emacs.
 - `nix develop --command make scope-oracle` regenerates the `elisp-scope` roles of `tests/fixtures/scope/` with Emacs.

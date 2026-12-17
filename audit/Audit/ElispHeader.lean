@@ -15,9 +15,18 @@ instance (priority := high) : Plausible.Arbitrary String where
 instance (priority := high) : Plausible.Arbitrary (List Char) where
   arbitrary := return (← headerText).toList
 
-#assay proved.parseLexicalCookie
-#assay proved.scanLoop
-#assay proved.feed
-#assay proved.readName
-#assay proved.readValue
-#assay proved.verdict
+open proved
+
+#assay parseLexicalCookie using
+  parseLexicalCookie_eq emacs_differential
+#assay scanLoop
+#assay feed using
+  first_line_must_be_a_comment hash_without_bang_is_unspecified skip_without_dash
+  trailing_variables_are_not_lexical shebang_line_is_skipped standard_cookies emacs_differential
+  hash_after_shebang_ends_scan
+#assay readName using
+  standard_cookies emacs_differential
+#assay readValue using
+  standard_cookies emacs_differential
+#assay verdict using
+  standard_cookies emacs_differential

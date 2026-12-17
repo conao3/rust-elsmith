@@ -9,7 +9,31 @@ instance (priority := high) : Plausible.Arbitrary Nat where
 
 set_option assay.maxSize 12
 
-#assay proved.activeParameter
-#assay proved.activeFrom
-#assay proved.keyIndex
-#assay proved.governingKey
+open proved
+
+private theorem rest_argument_example :
+    activeParameter [.positional, .positional, .rest] [none, none, none, none] none = some 2 :=
+  active_examples.1
+
+private theorem keyword_argument_example :
+    activeParameter [.positional, .key ":test", .key ":key"] [none] (some ":key") = some 2 :=
+  active_examples.2.1
+
+private theorem keyword_value_example :
+    activeParameter [.positional, .key ":test", .key ":key"] [none, some ":test"] none = some 1 :=
+  active_examples.2.2.1
+
+private theorem unknown_keyword_example :
+    activeParameter [.positional, .key ":test"] [none, some ":nope"] none = none :=
+  active_examples.2.2.2.2.1
+
+#assay activeParameter using
+  active_positional active_rest rest_argument_example keyword_argument_example keyword_value_example
+
+#assay activeFrom
+
+#assay keyIndex using
+  key_found key_missing keyword_argument_example keyword_value_example unknown_keyword_example
+
+#assay governingKey using
+  governing_value governing_keyword keyword_argument_example keyword_value_example

@@ -169,6 +169,8 @@ theorem hash_without_bang_is_unspecified (c : Char) (rest : List Char) (h : c �
     scan .start ('#' :: c :: rest) = ⟨.unspecified, 2⟩ := by
   simp [scan, feed, h]
 
+theorem hash_after_shebang_ends_scan : feed .afterShebang '#' = .done .unspecified := rfl
+
 theorem skip_without_dash (line rest : List Char)
     (hn : '\n' ∉ line) (hd : '-' ∉ line) :
     (scan (.skip .nominal) (line ++ '\n' :: rest)).cookie = .unspecified := by
