@@ -785,7 +785,7 @@ impl<'a> World<'a> {
         space: Space,
         open_views: &[View<'a>],
         open_paths: &HashSet<PathBuf>,
-        libraries: &'s [Arc<LibrarySummary>],
+        libraries: &mut Option<Vec<Arc<LibrarySummary>>>,
     ) -> Option<DiagnosticSymbol<'s>>
     where
         'a: 's,
@@ -839,10 +839,13 @@ impl<'a> World<'a> {
             }
             _ => return None,
         }
-        let (_, definition) = Self::find_library_definition(libraries, name, space, false)?;
+        let loaded = libraries.get_or_insert_with(|| {
+            catalog.required_libraries(&here.analysis.referenced_libraries())
+        });
+        let (_, definition) = Self::find_library_definition(loaded, name, space, false)?;
         let usage = (space == Space::Function
             && kind_from_kind_name(&definition.kind) == Kind::Function)
-            .then(|| definition.usage.as_deref().map(Cow::Borrowed))
+            .then(|| definition.usage.clone().map(Cow::Owned))
             .flatten();
         Some(DiagnosticSymbol {
             feature: None,

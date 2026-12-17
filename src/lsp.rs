@@ -16,7 +16,7 @@ use crate::intel::World;
 use crate::lifecycle::{Event, Phase, Reply, Request, request_allowed, transition};
 use crate::navigation::{self, Lines};
 use crate::position::Position;
-use crate::project::{self, UserConfig};
+use crate::project::{self, DiagnosticFilter, DiagnosticsConfig, UserConfig};
 use crate::semantic;
 use crate::trust::{self, Trust};
 use crate::workspace::Workspace;
@@ -96,6 +96,9 @@ struct Server<'a> {
     semantic: HashMap<String, (String, Vec<u32>)>,
     result_ids: u64,
     diagnostics: diagnostics::Diagnostics,
+    user_diagnostics: DiagnosticFilter,
+    init_diagnostics: Option<DiagnosticsConfig>,
+    client_diagnostics: Option<DiagnosticsConfig>,
     outbox: Vec<Value>,
     reload_environment: bool,
 }
@@ -128,9 +131,37 @@ impl<'a> Server<'a> {
             semantic: HashMap::new(),
             result_ids: 0,
             diagnostics: diagnostics::Diagnostics::default(),
+            user_diagnostics: DiagnosticFilter::default(),
+            init_diagnostics: None,
+            client_diagnostics: None,
             outbox: Vec::new(),
             reload_environment: false,
         }
+    }
+
+    pub(super) fn diagnostic_filter(&self, uri: &str) -> DiagnosticFilter {
+        let mut filter = url::Url::parse(uri)
+            .ok()
+            .and_then(|url| url.to_file_path().ok())
+            .and_then(|path| {
+                let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+                let workspace = self.workspace.get()?;
+                workspace
+                    .environments
+                    .iter()
+                    .filter(|env| canonical.starts_with(&env.root))
+                    .max_by_key(|env| env.root.components().count())
+                    .map(|env| env.diagnostics.clone())
+            })
+            .unwrap_or_else(|| self.user_diagnostics.clone());
+        let mut notes = Vec::new();
+        if let Some(config) = &self.init_diagnostics {
+            filter.apply(config, &mut notes, "initializationOptions");
+        }
+        if let Some(config) = &self.client_diagnostics {
+            filter.apply(config, &mut notes, "workspace/didChangeConfiguration");
+        }
+        filter
     }
 
     fn user_config(&mut self) -> UserConfig {
@@ -219,6 +250,13 @@ impl<'a> Server<'a> {
 
     fn start_loaders(&mut self) {
         let user = self.user_config();
+        let mut user_diagnostics = DiagnosticFilter::default();
+        let mut notes = Vec::new();
+        user_diagnostics.apply(&user.diagnostics, &mut notes, "config.toml");
+        for note in notes {
+            let _ = writeln!(self.log, "{note}");
+        }
+        self.user_diagnostics = user_diagnostics;
         let emacs_version = self.catalog_version();
         let explicit = self.options.emacs.clone();
         let configured = user.emacs_path.clone();
@@ -265,6 +303,11 @@ impl<'a> Server<'a> {
 
     fn ensure_loaded(&mut self) {
         let ready = self.loaders_ready();
+        let mut reloaded = false;
+        if std::mem::take(&mut self.reload_environment) {
+            self.start_loaders();
+            reloaded = true;
+        }
         self.catalog.finish(self.log);
         self.workspace.finish(self.log);
         let version_reloaded = if self.sync_workspace_emacs_version() {
@@ -278,12 +321,22 @@ impl<'a> Server<'a> {
                 workspace.mark_changed(path);
             }
             let updated = workspace.refresh();
+            if workspace.take_config_changed() {
+                self.diagnostic_config_changed();
+                if std::mem::take(&mut self.reload_environment) {
+                    self.start_loaders();
+                    self.catalog.finish(self.log);
+                    self.workspace.finish(self.log);
+                    self.update_static_diagnostics();
+                }
+                return;
+            }
             if updated > 0 || version_reloaded {
                 self.dependencies_changed();
                 return;
             }
         }
-        if !ready && self.loaders_ready() {
+        if (reloaded || !ready) && self.loaders_ready() {
             self.update_static_diagnostics();
         }
     }
@@ -380,6 +433,18 @@ impl<'a> Server<'a> {
             return Err((-32600, "Initialize has already been received"));
         }
         self.workspaces = workspace_roots(&params);
+        if let Some(config) = params
+            .get("initializationOptions")
+            .and_then(project::diagnostics_from_lsp_value)
+        {
+            let mut probe = DiagnosticFilter::default();
+            let mut notes = Vec::new();
+            probe.apply(&config, &mut notes, "initializationOptions");
+            for note in notes {
+                let _ = writeln!(self.log, "{note}");
+            }
+            self.init_diagnostics = Some(config);
+        }
         self.refresh_trust();
         self.client = capabilities.clone();
         let session = capabilities::negotiate(capabilities);
@@ -733,7 +798,21 @@ impl<'a> Server<'a> {
                     self.dependencies_changed();
                 }
             }
-            "workspace/didChangeConfiguration" => self.diagnostic_config_changed(),
+            "workspace/didChangeConfiguration" => {
+                if let Some(config) = params
+                    .get("settings")
+                    .and_then(project::diagnostics_from_lsp_value)
+                {
+                    let mut probe = DiagnosticFilter::default();
+                    let mut notes = Vec::new();
+                    probe.apply(&config, &mut notes, "workspace/didChangeConfiguration");
+                    for note in notes {
+                        let _ = writeln!(self.log, "{note}");
+                    }
+                    self.client_diagnostics = Some(config);
+                }
+                self.diagnostic_config_changed();
+            }
             "window/workDoneProgress/cancel" => {
                 if let Some(token) = params.get("token").and_then(Value::as_str) {
                     self.cancel_oracle(None, Some(token));
@@ -860,6 +939,14 @@ fn workspace_roots(params: &Value) -> Vec<PathBuf> {
 }
 
 pub fn check_source(text: &str, catalog: Option<&Catalog>) -> Vec<Value> {
+    check_source_with_filter(text, catalog, &DiagnosticFilter::default())
+}
+
+pub fn check_source_with_filter(
+    text: &str,
+    catalog: Option<&Catalog>,
+    filter: &DiagnosticFilter,
+) -> Vec<Value> {
     let tree = crate::syntax::Tree::parse_str(text);
     let analysis = crate::analysis::analyze(text, &tree);
     let view = crate::intel::View {
@@ -876,7 +963,7 @@ pub fn check_source(text: &str, catalog: Option<&Catalog>) -> Vec<Value> {
         encoding: crate::position::Encoding::Utf16,
         client: &Value::Null,
     };
-    crate::diagnostics::collect(&world, view)
+    crate::diagnostics::collect_with_filter(&world, view, filter)
         .0
         .into_iter()
         .map(|diagnostic| {

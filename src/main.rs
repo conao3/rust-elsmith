@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
 use elsmith::catalog::{self, Catalog};
-use elsmith::project::UserConfig;
+use elsmith::project::{DiagnosticFilter, UserConfig};
 use elsmith::{elisp_header, lsp, trust};
 use serde_json::{Value, json};
 
@@ -85,6 +85,9 @@ enum Check {
         /// Print the report and exit 1 if diagnostics meet this severity.
         #[arg(long, value_enum)]
         fail_on: Option<CheckFailure>,
+        /// Suppress a diagnostic code (repeatable), e.g. --disable unused-local.
+        #[arg(long = "disable", value_name = "CODE")]
+        disable: Vec<String>,
     },
 }
 
@@ -120,7 +123,11 @@ impl CheckFailure {
     }
 }
 
-fn check_file(path: &Path, emacs: Option<&Path>) -> io::Result<Value> {
+fn check_file(path: &Path, emacs: Option<&Path>, disable: &[String]) -> io::Result<Value> {
+    let mut filter = DiagnosticFilter::default();
+    filter
+        .disable_strict(disable)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let text = if path == Path::new("-") {
         io::read_to_string(io::stdin().lock())?
     } else {
@@ -138,7 +145,7 @@ fn check_file(path: &Path, emacs: Option<&Path>) -> io::Result<Value> {
         "LexicalBinding": elisp_header::lexical_cookie(&text).as_json(),
         "Lines": text.lines().count(),
         "Bytes": text.len(),
-        "Diagnostics": lsp::check_source(&text, catalog.as_ref()),
+        "Diagnostics": lsp::check_source_with_filter(&text, catalog.as_ref(), &filter),
     }))
 }
 
@@ -281,8 +288,10 @@ fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
             file,
             emacs,
             fail_on,
+            disable,
         }) => {
-            let report = check_file(&file, emacs.as_deref()).map_err(classify_cli_error)?;
+            let report =
+                check_file(&file, emacs.as_deref(), &disable).map_err(classify_cli_error)?;
             if fail_on.is_some_and(|threshold| threshold.matches(&report["Diagnostics"])) {
                 exit_code = 1;
             }

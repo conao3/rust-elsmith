@@ -1280,7 +1280,11 @@ mod tests {
             }))
             .unwrap();
             report
-                .diagnostics(text, crate::position::Encoding::Utf16)
+                .diagnostics(
+                    text,
+                    crate::position::Encoding::Utf16,
+                    &crate::project::DiagnosticFilter::default(),
+                )
                 .len()
         };
         assert_eq!(report(&header(r#"((emacs "26.1"))"#)), 1);

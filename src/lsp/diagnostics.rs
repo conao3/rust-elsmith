@@ -225,13 +225,14 @@ impl Server<'_> {
             let Some(generation) = self.generation(&uri) else {
                 continue;
             };
+            let filter = self.diagnostic_filter(&uri);
             let Some(world) = self.world() else {
                 continue;
             };
             let Some(view) = world.view(&uri) else {
                 continue;
             };
-            let (items, header) = diagnostics::collect(&world, view);
+            let (items, header) = diagnostics::collect_with_filter(&world, view, &filter);
             let id = self.next_result();
             let report = self.diagnostics.docs.get_mut(&uri).expect("open document");
             let stale = report.generation.as_ref() != Some(&generation);
@@ -359,9 +360,10 @@ impl Server<'_> {
             };
         }
 
+        let filter = self.diagnostic_filter(uri);
         let world = self.world().expect("initialized session");
         let items = world.load_view(uri).map_or_else(Vec::new, |loaded| {
-            diagnostics::collect(&world, loaded.as_view()).0
+            diagnostics::collect_with_filter(&world, loaded.as_view(), &filter).0
         });
         json!({"kind": "full", "items": items.into_iter().map(|item| item.value).collect::<Vec<_>>()})
     }
@@ -493,6 +495,9 @@ impl Server<'_> {
     }
 
     fn oracle_input(&self, uri: &str, form: Option<String>) -> Option<Input> {
+        if form.is_none() && !self.diagnostic_filter(uri).oracle_enabled() {
+            return None;
+        }
         let world = self.world()?;
         let catalog = world.catalog?;
         let view = world.view(uri)?;
@@ -712,12 +717,13 @@ impl Server<'_> {
                             "package-lint: {status}, {count} findings{}",
                             message.map_or(String::new(), |message| format!(" ({message})"))
                         );
+                        let filter = self.diagnostic_filter(&running.uri);
                         let doc = self
                             .documents
                             .get(&running.uri)
                             .expect("accepted open document");
                         let world = self.world().expect("initialized session");
-                        let items = oracle.diagnostics(&doc.text, world.encoding);
+                        let items = oracle.diagnostics(&doc.text, world.encoding, &filter);
                         let id = self.next_result();
                         let report = self
                             .diagnostics

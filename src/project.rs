@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,12 +9,128 @@ use serde_json::{Value, json};
 use crate::analysis::{Form, forms};
 use crate::syntax::{Kind, Tree};
 
+pub const DIAGNOSTIC_CODES: &[&str] = &[
+    "syntax",
+    "footer-lexical-binding",
+    "unused-local",
+    "missing-require",
+    "unbound-symbol",
+    "arity",
+    "emacs-version-requirement",
+    "byte-compile",
+    "checkdoc",
+    "package-lint",
+];
+
+pub fn canonical_diagnostic_name(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "syntax" => Some("syntax"),
+        "footer-lexical-binding" => Some("footer-lexical-binding"),
+        "unused-local" => Some("unused-local"),
+        "missing-require" => Some("missing-require"),
+        "unbound-symbol" => Some("unbound-symbol"),
+        "arity" => Some("arity"),
+        "emacs-version-requirement" => Some("emacs-version-requirement"),
+        "byte-compile" | "bytecomp" | "elsmith-bytecomp" => Some("elsmith-bytecomp"),
+        "checkdoc" | "elsmith-checkdoc" => Some("elsmith-checkdoc"),
+        "package-lint" | "elsmith-package-lint" => Some("elsmith-package-lint"),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct DiagnosticsConfig {
+    #[serde(default)]
+    pub disabled: Vec<String>,
+    #[serde(default)]
+    pub enabled: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiagnosticFilter {
+    disabled: HashSet<String>,
+}
+
+impl DiagnosticFilter {
+    pub fn apply(&mut self, config: &DiagnosticsConfig, notes: &mut Vec<String>, origin: &str) {
+        for raw in &config.disabled {
+            match canonical_diagnostic_name(raw) {
+                Some(canon) => {
+                    self.disabled.insert(canon.to_owned());
+                }
+                None => notes.push(format!("{origin}: unknown diagnostic `{raw}` is ignored")),
+            }
+        }
+        for raw in &config.enabled {
+            match canonical_diagnostic_name(raw) {
+                Some(canon) => {
+                    self.disabled.remove(canon);
+                }
+                None => notes.push(format!("{origin}: unknown diagnostic `{raw}` is ignored")),
+            }
+        }
+    }
+
+    pub fn disable_strict(&mut self, names: &[String]) -> Result<(), String> {
+        for raw in names {
+            match canonical_diagnostic_name(raw) {
+                Some(canon) => {
+                    self.disabled.insert(canon.to_owned());
+                }
+                None => {
+                    return Err(format!(
+                        "Unknown diagnostic `{raw}`; expected one of: {}",
+                        DIAGNOSTIC_CODES.join(", ")
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_disabled(&self, code_or_source: &str) -> bool {
+        canonical_diagnostic_name(code_or_source).is_some_and(|canon| self.disabled.contains(canon))
+    }
+
+    pub fn oracle_enabled(&self) -> bool {
+        !(self.is_disabled("elsmith-bytecomp")
+            && self.is_disabled("elsmith-checkdoc")
+            && self.is_disabled("elsmith-package-lint"))
+    }
+}
+
+pub fn diagnostics_from_lsp_value(value: &Value) -> Option<DiagnosticsConfig> {
+    let section = value
+        .get("diagnostics")
+        .or_else(|| value.pointer("/elsmith/diagnostics"))?;
+    let object = section.as_object()?;
+    let read_list = |key: &str| -> Vec<String> {
+        object
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Some(DiagnosticsConfig {
+        disabled: read_list("disabled"),
+        enabled: read_list("enabled"),
+    })
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct UserConfig {
     #[serde(default)]
     pub emacs_path: Option<PathBuf>,
     #[serde(default)]
     pub load_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub diagnostics: DiagnosticsConfig,
 }
 
 impl UserConfig {
@@ -32,6 +149,8 @@ struct ProjectFile {
     load_paths: Vec<String>,
     #[serde(default)]
     ignored_paths: Vec<String>,
+    #[serde(default)]
+    diagnostics: DiagnosticsConfig,
     #[serde(flatten)]
     other: toml::Table,
 }
@@ -47,6 +166,7 @@ pub struct Environment {
     pub root: PathBuf,
     pub load_paths: Vec<LoadPath>,
     pub ignored: Vec<PathBuf>,
+    pub diagnostics: DiagnosticFilter,
     pub notes: Vec<String>,
 }
 
@@ -314,6 +434,8 @@ pub fn resolve(root: &Path, inputs: &Inputs) -> Environment {
             ));
         }
     }
+    let mut diagnostics = DiagnosticFilter::default();
+    diagnostics.apply(&inputs.user.diagnostics, &mut env.notes, "config.toml");
     match fs::read_to_string(root.join("elsmith.toml")) {
         Ok(text) => match toml::from_str::<ProjectFile>(&text) {
             Ok(project) => {
@@ -324,6 +446,7 @@ pub fn resolve(root: &Path, inputs: &Inputs) -> Environment {
                     let path = root.join(path);
                     env.ignored.push(fs::canonicalize(&path).unwrap_or(path));
                 }
+                diagnostics.apply(&project.diagnostics, &mut env.notes, "elsmith.toml");
                 for key in project.other.keys() {
                     env.notes
                         .push(format!("elsmith.toml key `{key}` is ignored"));
@@ -334,6 +457,7 @@ pub fn resolve(root: &Path, inputs: &Inputs) -> Environment {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => env.notes.push(format!("elsmith.toml: {err}")),
     }
+    env.diagnostics = diagnostics;
     for (file, dot) in [("Keg", ".keg"), ("Eask", ".eask"), ("Cask", ".cask")] {
         let Ok(text) = fs::read_to_string(root.join(file)) else {
             continue;
@@ -527,5 +651,39 @@ mod tests {
                 .iter()
                 .any(|entry| entry.path == real.join(".keg/9.9/elpa/a"))
         );
+    }
+
+    #[test]
+    fn resolves_diagnostic_filters_across_user_project_and_lsp() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("elsmith.toml"),
+            "[diagnostics]\ndisabled = [\"missing-require\", \"unknown-code\"]\nenabled = [\"checkdoc\"]\n",
+        )
+        .unwrap();
+        let user = UserConfig {
+            diagnostics: DiagnosticsConfig {
+                disabled: vec!["checkdoc".into(), "package-lint".into()],
+                enabled: Vec::new(),
+            },
+            ..UserConfig::default()
+        };
+        let env = resolve(root, &inputs(&user));
+        assert!(env.diagnostics.is_disabled("missing-require"));
+        assert!(env.diagnostics.is_disabled("elsmith-package-lint"));
+        assert!(!env.diagnostics.is_disabled("elsmith-checkdoc"));
+        assert!(env.diagnostics.oracle_enabled());
+        assert!(env.notes.iter().any(|note| note.contains("unknown-code")));
+
+        let lsp_cfg = diagnostics_from_lsp_value(&json!({
+            "elsmith": {"diagnostics": {"disabled": ["byte-compile", "checkdoc"]}}
+        }))
+        .unwrap();
+        let mut combined = env.diagnostics.clone();
+        let mut notes = Vec::new();
+        combined.apply(&lsp_cfg, &mut notes, "lsp");
+        assert!(!combined.oracle_enabled());
+        assert!(notes.is_empty());
     }
 }

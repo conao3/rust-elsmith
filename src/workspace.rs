@@ -362,6 +362,7 @@ pub struct Workspace {
     watched: HashMap<PathBuf, (u64, u64)>,
     watcher: Option<RecommendedWatcher>,
     changes: Arc<Mutex<Changes>>,
+    config_changed: bool,
 }
 
 fn trim_allocator() {
@@ -438,6 +439,7 @@ impl Workspace {
             watched: HashMap::new(),
             watcher,
             changes,
+            config_changed: false,
         };
         for index in 0..workspace.environments.len() {
             let root = workspace.environments[index].root.clone();
@@ -700,6 +702,16 @@ impl Workspace {
                 }
                 continue;
             }
+            if !dependency
+                && path.file_name().and_then(|name| name.to_str()) == Some("elsmith.toml")
+                && self
+                    .roots
+                    .iter()
+                    .any(|root| path.parent() == Some(root.as_path()))
+            {
+                self.config_changed = true;
+                continue;
+            }
             if !path.is_file() {
                 updated += self.drop_subtree(&path);
                 continue;
@@ -733,6 +745,10 @@ impl Workspace {
             }
         }
         updated
+    }
+
+    pub(crate) fn take_config_changed(&mut self) -> bool {
+        std::mem::take(&mut self.config_changed)
     }
 
     pub(crate) fn has_unindexed_sources(&self) -> bool {
@@ -802,8 +818,7 @@ mod tests {
                 path: root.join(".keg/31.1/elpa/dep-1.0"),
                 source: "Keg",
             }],
-            ignored: Vec::new(),
-            notes: Vec::new(),
+            ..Environment::default()
         };
         let mut workspace = Workspace::build(vec![env], false);
         let mut names: Vec<(String, bool)> = workspace
@@ -963,8 +978,7 @@ mod tests {
                 path: dep.clone(),
                 source: "Keg",
             }],
-            ignored: Vec::new(),
-            notes: Vec::new(),
+            ..Environment::default()
         };
         let mut workspace = Workspace::build(vec![env], true);
         workspace.changes = Arc::new(Mutex::new(Changes::default()));

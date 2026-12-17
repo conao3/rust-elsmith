@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::navigation::Lines;
 use crate::position::Encoding;
+use crate::project::DiagnosticFilter;
 
 mod process;
 
@@ -134,11 +135,17 @@ impl Report {
         )
     }
 
-    pub fn diagnostics(self, text: &str, encoding: Encoding) -> Vec<Value> {
+    pub fn diagnostics(
+        self,
+        text: &str,
+        encoding: Encoding,
+        filter: &DiagnosticFilter,
+    ) -> Vec<Value> {
         let lines = Lines::new(text, encoding);
         // The static `emacs-version-requirement` check replaces package-lint's
         // version findings for files with their own `emacs` requirement.
-        let static_versions = crate::emacs_version::package_requires(text).is_some();
+        let static_versions = !filter.is_disabled("emacs-version-requirement")
+            && crate::emacs_version::package_requires(text).is_some();
         let offsets: Vec<_> = text
             .char_indices()
             .filter_map(|(offset, c)| {
@@ -153,6 +160,7 @@ impl Report {
                 !(static_versions
                     && crate::emacs_version::package_lint_version_message(&finding.message))
             }))
+            .filter(|finding| !filter.is_disabled(&finding.source))
             .filter_map(|finding| {
                 let start = *offsets.get(finding.start)?;
                 let end = *offsets.get(

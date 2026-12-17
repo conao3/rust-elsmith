@@ -6,6 +6,7 @@ use crate::analysis::{Role, Space, can_rename_local_at, forms};
 use crate::elisp_header::{Cookie, lexical_cookie};
 use crate::intel::{View, World};
 use crate::navigation::Lines;
+use crate::project::DiagnosticFilter;
 use crate::signature::{Param, parse_usage};
 use crate::syntax::{Kind, Node};
 
@@ -158,7 +159,11 @@ fn header_edit(text: &str, lines: &Lines<'_>, value: &str) -> Value {
     })
 }
 
-pub(crate) fn collect<'a>(world: &World<'a>, view: View<'a>) -> (Vec<Diagnostic>, Option<Action>) {
+pub(crate) fn collect_with_filter<'a>(
+    world: &World<'a>,
+    view: View<'a>,
+    filter: &DiagnosticFilter,
+) -> (Vec<Diagnostic>, Option<Action>) {
     let lines = Lines::new(view.text, world.encoding);
     let mut out = Vec::new();
     syntax(&view.tree.root, 0, &lines, &mut out);
@@ -238,10 +243,7 @@ pub(crate) fn collect<'a>(world: &World<'a>, view: View<'a>) -> (Vec<Diagnostic>
         .collect();
     let open_views = world.open_views();
     let open_paths = world.open_paths();
-    let libraries = world
-        .catalog
-        .map(|catalog| catalog.required_libraries(&view.analysis.referenced_libraries()))
-        .unwrap_or_default();
+    let mut libraries = None;
     let mut symbols = HashMap::new();
     for occurrence in &view.analysis.occurrences {
         if !occurrence.certain
@@ -256,8 +258,14 @@ pub(crate) fn collect<'a>(world: &World<'a>, view: View<'a>) -> (Vec<Diagnostic>
         let name = occurrence.name.as_str();
         let space = occurrence.space;
         let (info, require) = symbols.entry((name, space)).or_insert_with(|| {
-            let info =
-                world.diagnostic_symbol(view, name, space, &open_views, &open_paths, &libraries);
+            let info = world.diagnostic_symbol(
+                view,
+                name,
+                space,
+                &open_views,
+                &open_paths,
+                &mut libraries,
+            );
             let require = info
                 .as_ref()
                 .and_then(|info| info.feature)
@@ -355,16 +363,23 @@ pub(crate) fn collect<'a>(world: &World<'a>, view: View<'a>) -> (Vec<Diagnostic>
             ));
         }
     }
-    for finding in crate::emacs_version::check_with(view, &all, |name, space| {
-        world.has_defined_symbol(view, name, space, &open_views, &open_paths)
-    }) {
-        out.push(warning(
-            &lines,
-            (finding.start, finding.end),
-            "emacs-version-requirement",
-            finding.message,
-        ));
+    if !filter.is_disabled("emacs-version-requirement") {
+        for finding in crate::emacs_version::check_with(view, &all, |name, space| {
+            world.has_defined_symbol(view, name, space, &open_views, &open_paths)
+        }) {
+            out.push(warning(
+                &lines,
+                (finding.start, finding.end),
+                "emacs-version-requirement",
+                finding.message,
+            ));
+        }
     }
+    out.retain(|item| {
+        item.value["code"]
+            .as_str()
+            .is_none_or(|code| !filter.is_disabled(code))
+    });
     out.sort_by_key(|item| {
         let start = &item.value["range"]["start"];
         (start["line"].as_u64(), start["character"].as_u64())

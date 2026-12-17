@@ -47,6 +47,8 @@ The server finds Emacs in this order: `--emacs`, `emacs_path` in `$XDG_CONFIG_HO
 
 On the first start for an Emacs binary, a background job runs `emacs -Q --batch` in an empty temporary directory. It clears the environment and sets only `HOME`, to that directory. The job records the function, macro, special form, variable and feature tables of that Emacs before it loads anything. Only then does it load `help-fns` to name the C files of primitives and C variables. It evaluates no project code. Elsmith stores the result in `$XDG_CACHE_HOME/elsmith/catalog/KEY.json`. `KEY` is a hash of the catalog schema and the real path, modification time and size of the binary. The file also records the Emacs version and the `load-path` order. Elsmith rebuilds the catalog when any of those `load-path` directories changes. Standard library sources from `.el.gz` files are written once, read-only, to `$XDG_CACHE_HOME/elsmith/stdlib/KEY/RELATIVE-PATH.el`.
 
+When a file imports or references a non-preloaded built-in library (such as `eglot` via `require`, `with-eval-after-load`, `use-package`, `leaf` or `declare-function`), Elsmith lazily indexes its `.el`, `.el.gz` or `.elc` file and same-prefix submodules from the Emacs `load-path`, caching compact symbol summaries in memory. Non-autoloaded functions, macros and variables from those libraries are then available for diagnostics, arity checks, hover, completion and go-to-definition.
+
 ```bash
 elsmith catalog build-catalog [--emacs PATH] [--force]
 elsmith catalog show-catalog [--emacs PATH]
@@ -59,12 +61,12 @@ On x86_64 Linux with Emacs 31.1 and a release build, the median of 7 runs from p
 Elsmith reads the project configuration as data and never evaluates it. The load path comes from these sources, in priority order:
 
 1. `load_paths` in the user `config.toml`.
-2. `load_paths` in `elsmith.toml` at the workspace root. `ignored_paths` excludes directories from the index. Other keys, including `emacs_path`, are ignored and logged.
+2. `load_paths` in `elsmith.toml` at the workspace root. `ignored_paths` excludes directories from the index, and `[diagnostics]` configures diagnostic suppression. Other keys, including `emacs_path`, are ignored and logged.
 3. Installed packages in `.keg/VERSION/elpa/`, `.eask/VERSION/elpa/` and `.cask/VERSION/elpa/` when the matching `Keg`, `Eask` or `Cask` file exists, plus literal `load-path` and `load-paths` entries in `Eask`.
 4. Literal strings for `elisp-flymake-byte-compile-load-path` or `load-path` in `.dir-locals.el`, then `lisp/`, `test/` and the root.
 5. `EMACSLOADPATH`, only for a trusted workspace.
 
-The index walks each root with `.gitignore` rules. It also reads the files directly inside each load path directory that lies outside the root or under `.keg`, `.eask` or `.cask`. It watches every indexed directory without recursion and also accepts `workspace/didChangeWatchedFiles`.
+The index walks each root with `.gitignore` rules and keeps compact per-file symbol summaries in memory instead of full syntax trees for closed files. It also reads `.el`, `.el.gz` and `.elc` files directly inside each load path directory that lies outside the root or under `.keg`, `.eask` or `.cask`. It watches every indexed directory without recursion and also accepts `workspace/didChangeWatchedFiles`.
 
 ## Install and run
 
@@ -91,7 +93,7 @@ Point your editor at `elsmith server run-server`. The server reserves stdout for
 
 ```text
 elsmith server run-server [--emacs PATH] [--log-file PATH]
-elsmith check check-file --file PATH|- [--emacs PATH] [--fail-on error|warning]
+elsmith check check-file --file PATH|- [--emacs PATH] [--fail-on error|warning] [--disable CODE]...
 elsmith catalog build-catalog [--emacs PATH] [--force]
 elsmith catalog show-catalog [--emacs PATH]
 elsmith trust list-roots
@@ -103,7 +105,7 @@ Use `--output json|text|table` for CLI reports. JSON is the default. `--debug` l
 
 `check-file` reports `File`, `LexicalBinding`, `Lines`, `Bytes` and `Diagnostics`. `LexicalBinding` follows the cookie scanner of Emacs 31.1 `load`. The cookie must sit in a comment on the first line, or on the second line after a shebang. `nil` gives `false`, any other value gives `true`, and a missing cookie gives `null`. A `Local Variables:` entry for this setting produces a warning. `Diagnostics` contains the static findings with zero-based UTF-16 positions. Symbol checks also use the cached Emacs catalog when available.
 
-Use `--file -` to check UTF-8 from standard input; the report uses `-` as the file name. By default, findings do not affect the exit status. For CI, `--fail-on error` returns 1 for any error, and `--fail-on warning` returns 1 for any warning or error. The report is printed in either case.
+Use `--file -` to check UTF-8 from standard input; the report uses `-` as the file name. By default, findings do not affect the exit status. For CI, `--fail-on error` returns 1 for any error, and `--fail-on warning` returns 1 for any warning or error. The report is printed in either case. Repeat `--disable CODE` to suppress specific static diagnostic codes.
 
 `build-catalog` and `show-catalog` report the Emacs path, version, cache file, standard library cache directory and the number of functions, primitives, special forms, macros, autoloads, variables, features and libraries. `build-catalog` also reports whether it reused the cache and how long it took. `show-catalog` exits with 254 when no catalog is cached.
 
@@ -124,6 +126,19 @@ Syntax errors, arity mismatches, unused lexical locals, unknown symbols, footer-
 The `emacs-version-requirement` warning applies to a file whose own `Package-Requires` header, read like `lm-package-requires`, names an `emacs` version. It reports a free reference to a function or variable, or an unconditional `(require 'FEATURE)`, that Emacs added in a later release, for example "`file-name-concat` needs Emacs 28.1, but Package-Requires declares 26.1". A declared major version alone, such as `"25"`, means its first release, 25.1. A name that was removed and added again reports its latest addition. The check skips bindings, assignments, quoted data, arguments of macros defined in the file, quoted hook and variable names passed to functions such as `add-hook`, `bound-and-true-p`, and `(require 'FEATURE nil t)`. It also skips names defined in the file or the workspace, names provided by `compat` when it is a dependency, a dependency's own feature and `NAME-` prefix, the backport libraries known to package-lint and the file's own feature prefix. A test of `boundp`, `fboundp`, `functionp`, `macrop`, `featurep`, `bound-and-true-p` or `(require 'X nil t)` covers the same name in the guarded part of `if`, `when`, `and` and `cond`. With `not` or `null`, it covers the else branch of `if`, the body of `unless` and the later `cond` clauses. A comparison of `emacs-version`, `emacs-major-version` or `emacs-minor-version` covers every branch. A feature test does not cover the feature's functions. Other guard shapes, such as `or` with a positive test, `if-let`, `condition-case`, `ignore-errors` or a guard in a caller, are not recognized. While this check is active, package-lint findings of the form "You should depend on (emacs ...) if you need `NAME'." are dropped. The release data comes from package-lint's `data/stdlib-changes` and `data/compat-symbols`, bundled in [`data/package-lint/`](data/package-lint/README.md) under GPL-3.0-or-later, Copyright (C) 2014-2026 Steve Purcell, Fanael Linithien and contributors. The build compiles them into sorted tables.
 
 Code actions can prefix an unused lexical local with `_` or insert a `require` for a uniquely resolved feature. Adding or moving a `lexical-binding` cookie is an explicit refactor because it can change how the file executes.
+
+### Suppressing diagnostics
+
+Static diagnostic codes (`syntax`, `footer-lexical-binding`, `unused-local`, `missing-require`, `unbound-symbol`, `arity`, `emacs-version-requirement`) and trusted Emacs diagnostic sources (`byte-compile` / `elsmith-bytecomp`, `checkdoc` / `elsmith-checkdoc`, `package-lint` / `elsmith-package-lint`) can be disabled in `$XDG_CONFIG_HOME/elsmith/config.toml`, in the workspace `elsmith.toml`, or through LSP `initializationOptions` and `workspace/didChangeConfiguration`. Later layers merge on top of earlier ones, and `enabled` re-enables an entry disabled by an earlier layer.
+
+```toml
+# elsmith.toml or $XDG_CONFIG_HOME/elsmith/config.toml
+[diagnostics]
+disabled = ["missing-require", "checkdoc"]
+# enabled = ["checkdoc"]
+```
+
+In LSP settings, pass `{"diagnostics": {"disabled": ["missing-require"]}}` (or nest it under `elsmith`). Disabling all three Emacs sources skips spawning the Emacs diagnostic job on save. Diagnostic filters never affect workspace trust.
 
 To expand a project macro, call `workspace/executeCommand` with command `elsmith.expandMacro` and one argument containing `uri` and the LSP `position` of the macro name in a call. In a trusted workspace with saved dependencies, the result contains `once` and `all` with the expansions from `macroexpand-1` and `macroexpand-all`. Elsmith caches the result until the diagnostic snapshot changes.
 

@@ -783,3 +783,78 @@ fn timeout_and_shutdown_reap_the_emacs_process_group() {
     assert!(gone(&pids));
     assert!(!wire.messages.iter().any(eval_diagnostics));
 }
+
+#[test]
+fn diagnostic_controls_suppress_configured_static_and_oracle_findings() {
+    let Some(emacs) = emacs() else {
+        return;
+    };
+    let mut wire = Session::start(
+        json!({"textDocument": {"diagnostic": {}}}),
+        true,
+        Some(&emacs),
+    );
+    let dependency = wire.file("els-lib.el");
+    let file = wire.file("sample.el");
+    fs::write(
+        &dependency,
+        format!("{HEADER}(defun els-lib-hello () 0)\n(provide 'els-lib)\n"),
+    )
+    .unwrap();
+    let text = format!("{HEADER}(els-lib-hello)\n(let ((unused 1)) nil)\n");
+    fs::write(&file, &text).unwrap();
+    fs::write(
+        wire.file("elsmith.toml"),
+        "[diagnostics]\ndisabled = [\"missing-require\"]\n",
+    )
+    .unwrap();
+    wire.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": uri(&wire.file("elsmith.toml")), "type": 2}]}),
+    );
+    wire.open(&file, 1, &text);
+    // Wait for workspace & catalog to finish reloading with elsmith.toml.
+    wire.call(
+        "textDocument/hover",
+        json!({
+            "textDocument": {"uri": uri(&file)}, "position": {"line": 1, "character": 2}
+        }),
+    );
+    let report = wire.pull(&file, None);
+    let diagnostics = items(&report["items"]);
+    assert!(
+        diagnostics
+            .iter()
+            .all(|item| item["code"] != "missing-require"),
+        "{diagnostics:?}"
+    );
+    code(diagnostics, "unused-local");
+
+    // Re-enable missing-require and disable unused-local via didChangeConfiguration.
+    wire.notify(
+        "workspace/didChangeConfiguration",
+        json!({
+            "settings": {
+                "diagnostics": {
+                    "disabled": ["unused-local"],
+                    "enabled": ["missing-require"]
+                }
+            }
+        }),
+    );
+    wire.call(
+        "textDocument/hover",
+        json!({
+            "textDocument": {"uri": uri(&file)}, "position": {"line": 1, "character": 2}
+        }),
+    );
+    let updated = wire.pull(&file, None);
+    let diagnostics = items(&updated["items"]);
+    assert!(
+        diagnostics
+            .iter()
+            .all(|item| item["code"] != "unused-local"),
+        "{diagnostics:?}"
+    );
+    code(diagnostics, "missing-require");
+}

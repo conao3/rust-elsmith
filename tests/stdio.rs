@@ -376,6 +376,17 @@ fn file_check_accepts_stdin_and_optionally_fails_at_a_diagnostic_threshold() {
     );
     let clean = run(b"nil", &["--fail-on", "warning"]);
     assert_eq!(clean.status.code(), Some(0));
+    let suppressed = run(
+        warning,
+        &["--disable", "unused-local", "--fail-on", "warning"],
+    );
+    assert_eq!(suppressed.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&suppressed.stdout).unwrap()["Diagnostics"],
+        json!([])
+    );
+    let bad_disable = run(warning, &["--disable", "no-such-code"]);
+    assert_eq!(bad_disable.status.code(), Some(254));
     let invalid = run(&[0xff], &["--fail-on", "error"]);
     assert_eq!(invalid.status.code(), Some(254));
     assert!(invalid.stdout.is_empty());
