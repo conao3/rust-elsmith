@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::analysis::{Analysis, Import, Origin, Role, Space, analyze};
+use crate::catalog::{read_library_text, summarize_elc};
 use crate::formatting::{Indent, extract_indentation_specs};
 use crate::intel::{Parsed, definition_usage_and_doc_span, string_value};
 use crate::position::{self, Encoding};
@@ -96,6 +97,7 @@ pub struct IndexedDefinition {
     pub declaration: bool,
     pub usage: Option<String>,
     pub doc_span: Option<(usize, usize)>,
+    pub doc_inline: Option<String>,
 }
 
 pub struct FileIndex {
@@ -146,6 +148,7 @@ impl FileIndex {
                     declaration: definition.declaration,
                     usage,
                     doc_span,
+                    doc_inline: None,
                 }
             })
             .collect();
@@ -169,6 +172,117 @@ impl FileIndex {
             has_errors,
             dependency,
         })
+    }
+
+    fn read_dependency(path: &Path) -> Option<Self> {
+        let name = path.file_name().and_then(|n| n.to_str())?;
+        if name.ends_with(".el") {
+            return Self::read(path, true);
+        }
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+            return None;
+        }
+        let bytes = fs::read(path).ok()?;
+        let content_hash: [u8; 32] = Sha256::digest(&bytes).into();
+        let uri = url::Url::from_file_path(path).ok()?.to_string();
+        if name.ends_with(".el.gz") {
+            let text = read_library_text(path)?;
+            let tree = Tree::parse_str(&text);
+            let analysis = analyze(&text, &tree);
+            let line_ranges: Vec<(usize, usize)> = position::line_ranges(&text).collect();
+            let mut definitions: Vec<IndexedDefinition> = analysis
+                .definitions
+                .iter()
+                .map(|definition| {
+                    let (usage, doc_span) = definition_usage_and_doc_span(&text, &tree, definition);
+                    let doc_inline = doc_span.map(|(start, end)| string_value(&text[start..end]));
+                    IndexedDefinition {
+                        name: definition.name.clone(),
+                        space: definition.space,
+                        kind: definition.kind.clone(),
+                        range: definition.range,
+                        full_range: IndexedRange::from_ranges(
+                            &text,
+                            &line_ranges,
+                            definition.range,
+                        ),
+                        selection: definition.selection,
+                        selection_range: IndexedRange::from_ranges(
+                            &text,
+                            &line_ranges,
+                            definition.selection,
+                        ),
+                        origin: definition.origin.clone(),
+                        declaration: definition.declaration,
+                        usage,
+                        doc_span: None,
+                        doc_inline,
+                    }
+                })
+                .collect();
+            definitions.shrink_to_fit();
+            let mut imports = analysis.imports;
+            imports.shrink_to_fit();
+            let mut shorthands = analysis.shorthands;
+            shorthands.shrink_to_fit();
+            let mut indent_specs = extract_indentation_specs(&text, &tree);
+            indent_specs.shrink_to_fit();
+            return Some(Self {
+                uri,
+                path: path.to_owned(),
+                content_hash,
+                definitions,
+                imports,
+                shorthands,
+                indent_specs,
+                round_trips: false,
+                has_errors: tree.errors() != 0,
+                dependency: true,
+            });
+        }
+        if name.ends_with(".elc") {
+            let (raw_defs, reqs) = summarize_elc(&bytes);
+            let mut definitions: Vec<IndexedDefinition> = raw_defs
+                .into_iter()
+                .map(|definition| IndexedDefinition {
+                    name: definition.name,
+                    space: definition.space,
+                    kind: definition.kind,
+                    range: (0, 0),
+                    full_range: definition.selection_range,
+                    selection: definition.selection,
+                    selection_range: definition.selection_range,
+                    origin: Origin::Direct,
+                    declaration: definition.declaration,
+                    usage: definition.usage,
+                    doc_span: None,
+                    doc_inline: definition.doc,
+                })
+                .collect();
+            definitions.shrink_to_fit();
+            let mut imports: Vec<Import> = reqs
+                .into_iter()
+                .map(|feature| Import {
+                    file: feature.clone(),
+                    feature: Some(feature),
+                })
+                .collect();
+            imports.shrink_to_fit();
+            return Some(Self {
+                uri,
+                path: path.to_owned(),
+                content_hash,
+                definitions,
+                imports,
+                shorthands: Vec::new(),
+                indent_specs: Vec::new(),
+                round_trips: false,
+                has_errors: false,
+                dependency: true,
+            });
+        }
+        None
     }
 
     pub fn provides(&self) -> impl Iterator<Item = &str> {
@@ -261,6 +375,22 @@ fn trim_allocator() {
 fn dir_id(path: &Path) -> Option<(u64, u64)> {
     let meta = fs::metadata(path).ok()?;
     meta.is_dir().then_some((meta.dev(), meta.ino()))
+}
+
+fn dependency_stem_and_rank(path: &Path) -> Option<(&str, u8)> {
+    let name = path.file_name()?.to_str()?;
+    if name.starts_with(".#") || name == ".dir-locals.el" {
+        return None;
+    }
+    if let Some(stem) = name.strip_suffix(".el") {
+        Some((stem, 3))
+    } else if let Some(stem) = name.strip_suffix(".el.gz") {
+        Some((stem, 2))
+    } else if let Some(stem) = name.strip_suffix(".elc") {
+        Some((stem, 1))
+    } else {
+        None
+    }
 }
 
 fn is_elisp(path: &Path) -> bool {
@@ -482,11 +612,25 @@ impl Workspace {
 
     fn load_dependency(&mut self, dir: &Path, entries: fs::ReadDir) {
         self.watch(dir);
+        let mut chosen: BTreeMap<String, (u8, PathBuf)> = BTreeMap::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if is_elisp(&path)
-                && !self.files.contains_key(&path)
-                && let Some(file) = FileIndex::read(&path, true)
+            if let Some((stem, rank)) = dependency_stem_and_rank(&path) {
+                match chosen.entry(stem.to_owned()) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert((rank, path));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                        if rank > slot.get().0 {
+                            slot.insert((rank, path));
+                        }
+                    }
+                }
+            }
+        }
+        for (_, (_, path)) in chosen {
+            if !self.files.contains_key(&path)
+                && let Some(file) = FileIndex::read_dependency(&path)
             {
                 self.insert_file(path, file);
             }
@@ -560,10 +704,15 @@ impl Workspace {
                 updated += self.drop_subtree(&path);
                 continue;
             }
-            if !is_elisp(&path) {
+            if !(is_elisp(&path) || (dependency && dependency_stem_and_rank(&path).is_some())) {
                 continue;
             }
-            match FileIndex::read(&path, dependency) {
+            let read = if dependency {
+                FileIndex::read_dependency(&path)
+            } else {
+                FileIndex::read(&path, false)
+            };
+            match read {
                 Some(file)
                     if self.get_path(&path).is_some_and(|old| {
                         old.content_hash == file.content_hash && old.dependency == file.dependency

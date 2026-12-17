@@ -12,7 +12,7 @@ use crate::capabilities::{self, Session};
 use crate::catalog::{self, Catalog};
 use crate::document::Documents;
 use crate::framing;
-use crate::intel::{ParsedCache, World};
+use crate::intel::World;
 use crate::lifecycle::{Event, Phase, Reply, Request, request_allowed, transition};
 use crate::navigation::{self, Lines};
 use crate::position::Position;
@@ -93,7 +93,6 @@ struct Server<'a> {
     workspace: Loader<Workspace>,
     workspace_emacs_version: Option<String>,
     pending_changes: Vec<PathBuf>,
-    parsed: ParsedCache,
     semantic: HashMap<String, (String, Vec<u32>)>,
     result_ids: u64,
     diagnostics: diagnostics::Diagnostics,
@@ -126,7 +125,6 @@ impl<'a> Server<'a> {
             workspace: Loader::Idle,
             workspace_emacs_version: None,
             pending_changes: Vec::new(),
-            parsed: ParsedCache::default(),
             semantic: HashMap::new(),
             result_ids: 0,
             diagnostics: diagnostics::Diagnostics::default(),
@@ -343,7 +341,6 @@ impl<'a> Server<'a> {
             workspace: self.workspace.get(),
             catalog: self.catalog.get().and_then(Option::as_ref),
             cache: self.cache_dir.as_deref(),
-            parsed: &self.parsed,
             encoding: capabilities::position_encoding(session),
             client: &self.client,
         })
@@ -876,7 +873,6 @@ pub fn check_source(text: &str, catalog: Option<&Catalog>) -> Vec<Value> {
         workspace: None,
         catalog,
         cache: None,
-        parsed: &ParsedCache::default(),
         encoding: crate::position::Encoding::Utf16,
         client: &Value::Null,
     };

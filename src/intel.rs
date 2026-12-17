@@ -2,12 +2,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
 use crate::analysis::{Analysis, Definition, Form, Role, Space, analyze, form_at_range, forms};
-use crate::catalog::{self, Catalog, Kind, Source};
+use crate::catalog::{self, Catalog, Kind, LibraryDefinition, LibrarySummary, Source};
 use crate::document::Documents;
 use crate::navigation::{self, Lines};
 use crate::position::{Encoding, Position};
@@ -33,14 +33,11 @@ pub struct Parsed {
     pub analysis: Analysis,
 }
 
-pub type ParsedCache = Mutex<HashMap<PathBuf, Arc<Parsed>>>;
-
 pub(crate) struct World<'a> {
     pub documents: &'a Documents,
     pub workspace: Option<&'a Workspace>,
     pub catalog: Option<&'a Catalog>,
     pub cache: Option<&'a Path>,
-    pub parsed: &'a ParsedCache,
     pub encoding: Encoding,
     pub client: &'a Value,
 }
@@ -574,8 +571,15 @@ impl<'a> World<'a> {
 
     fn indexed_definition_info(&self, file: &FileIndex, definition: &IndexedDefinition) -> Info {
         let line = definition.selection_range.start.line as usize + 1;
-        let origin = format!("defined in `{}` (line {line})", file_label(&file.uri));
-        let doc = definition.doc_span.and_then(|span| file.load_doc(span));
+        let origin = if file.path.extension().and_then(|ext| ext.to_str()) == Some("elc") {
+            format!("defined in `{}` (byte-compiled)", file_label(&file.uri))
+        } else {
+            format!("defined in `{}` (line {line})", file_label(&file.uri))
+        };
+        let doc = definition
+            .doc_inline
+            .clone()
+            .or_else(|| definition.doc_span.and_then(|span| file.load_doc(span)));
         Info {
             usage: definition.usage.clone(),
             role: role_text(&definition.kind, definition.space),
@@ -708,6 +712,51 @@ impl<'a> World<'a> {
         }
     }
 
+    fn required_libraries(&self, view: View<'_>) -> Vec<Arc<LibrarySummary>> {
+        let Some(catalog) = self.catalog else {
+            return Vec::new();
+        };
+        let seeds = view.analysis.referenced_libraries();
+        catalog.required_libraries(&seeds)
+    }
+
+    fn find_library_definition<'s>(
+        libraries: &'s [Arc<LibrarySummary>],
+        name: &str,
+        space: Space,
+        declaration: bool,
+    ) -> Option<(&'s LibrarySummary, &'s LibraryDefinition)> {
+        for library in libraries {
+            if let Some(definition) = library.definitions.iter().find(|definition| {
+                definition.name == name
+                    && definition.space == space
+                    && definition.declaration == declaration
+            }) {
+                return Some((library.as_ref(), definition));
+            }
+        }
+        None
+    }
+
+    fn library_info(
+        &self,
+        catalog: &Catalog,
+        library: &LibrarySummary,
+        definition: &LibraryDefinition,
+    ) -> Info {
+        let origin = self.emacs_origin(catalog, Source::Lisp(library.path.clone()));
+        Info {
+            usage: definition.usage.clone(),
+            role: role_text(&definition.kind, definition.space),
+            origin,
+            doc: definition.doc.clone(),
+            feature: None,
+            source: "emacs",
+            kind: (definition.space == Space::Function)
+                .then(|| kind_from_kind_name(&definition.kind)),
+        }
+    }
+
     pub fn info(&self, here: Option<View<'a>>, name: &str, space: Space) -> Option<Info> {
         let open_views = self.open_views();
         let open_paths = self.open_paths();
@@ -718,18 +767,29 @@ impl<'a> World<'a> {
             Some(FoundDefinition::Indexed(file, definition)) => {
                 Some(self.indexed_definition_info(file, definition))
             }
-            None => self.catalog_info(name, space),
+            None => self.catalog_info(name, space).or_else(|| {
+                let catalog = self.catalog?;
+                let view = here?;
+                let libraries = self.required_libraries(view);
+                let (library, definition) =
+                    Self::find_library_definition(&libraries, name, space, false)?;
+                Some(self.library_info(catalog, library, definition))
+            }),
         }
     }
 
-    pub(crate) fn diagnostic_symbol(
-        &self,
+    pub(crate) fn diagnostic_symbol<'s>(
+        &'s self,
         here: View<'a>,
         name: &str,
         space: Space,
         open_views: &[View<'a>],
         open_paths: &HashSet<PathBuf>,
-    ) -> Option<DiagnosticSymbol<'a>> {
+        libraries: &'s [Arc<LibrarySummary>],
+    ) -> Option<DiagnosticSymbol<'s>>
+    where
+        'a: 's,
+    {
         match self.find_definition(Some(here), name, space, open_views, open_paths) {
             Some(FoundDefinition::Open(view, definition, local)) => {
                 let usage = (space == Space::Function
@@ -757,23 +817,37 @@ impl<'a> World<'a> {
         let catalog = self.catalog?;
         match space {
             Space::Function => {
-                let function = catalog.function(name)?;
-                let usage = if matches!(catalog.kind(name), Some(Kind::Function | Kind::Subr)) {
-                    function.usage.as_deref().map(Cow::Borrowed)
-                } else {
-                    None
-                };
-                Some(DiagnosticSymbol {
-                    feature: None,
-                    usage,
-                })
+                if let Some(function) = catalog.function(name) {
+                    let usage = if matches!(catalog.kind(name), Some(Kind::Function | Kind::Subr)) {
+                        function.usage.as_deref().map(Cow::Borrowed)
+                    } else {
+                        None
+                    };
+                    return Some(DiagnosticSymbol {
+                        feature: None,
+                        usage,
+                    });
+                }
             }
-            Space::Value => catalog.variable(name).map(|_| DiagnosticSymbol {
-                feature: None,
-                usage: None,
-            }),
-            _ => None,
+            Space::Value => {
+                if catalog.variable(name).is_some() {
+                    return Some(DiagnosticSymbol {
+                        feature: None,
+                        usage: None,
+                    });
+                }
+            }
+            _ => return None,
         }
+        let (_, definition) = Self::find_library_definition(libraries, name, space, false)?;
+        let usage = (space == Space::Function
+            && kind_from_kind_name(&definition.kind) == Kind::Function)
+            .then(|| definition.usage.as_deref().map(Cow::Borrowed))
+            .flatten();
+        Some(DiagnosticSymbol {
+            feature: None,
+            usage,
+        })
     }
 
     fn render(&self, info: &Info, name: &str, markdown: bool) -> String {
@@ -846,27 +920,49 @@ impl<'a> World<'a> {
         })
     }
 
-    fn parsed(&self, path: &Path) -> Option<Arc<Parsed>> {
-        if let Some(found) = self.parsed.lock().ok()?.get(path) {
-            return Some(Arc::clone(found));
+    fn library_locations(
+        &self,
+        catalog: &Catalog,
+        path: &Path,
+        name: &str,
+        space: Space,
+    ) -> Option<Value> {
+        let cache = self.cache?;
+        let summary = catalog.library_summary_at(path)?;
+        let source = summary.source_path.as_deref()?;
+        let openable = catalog.openable(source, cache).ok()?;
+        let uri = url::Url::from_file_path(&openable).ok()?.to_string();
+        let found: Vec<&LibraryDefinition> = summary
+            .definitions
+            .iter()
+            .filter(|definition| definition.name == name && definition.space == space)
+            .collect();
+        let best: Vec<&LibraryDefinition> = found
+            .iter()
+            .copied()
+            .filter(|definition| !definition.declaration)
+            .collect();
+        let chosen = if best.is_empty() { found } else { best };
+        if chosen.is_empty() {
+            return Some(json!([{
+                "uri": uri,
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
+            }]));
         }
-        let text = String::from_utf8(fs::read(path).ok()?).ok()?;
-        let tree = Tree::parse_str(&text);
-        let analysis = analyze(&text, &tree);
-        let parsed = Arc::new(Parsed {
-            uri: url::Url::from_file_path(path).ok()?.to_string(),
-            text,
-            tree,
-            analysis,
-        });
-        self.parsed
-            .lock()
-            .ok()?
-            .insert(path.to_owned(), Arc::clone(&parsed));
-        Some(parsed)
+        Some(Value::Array(
+            chosen
+                .into_iter()
+                .map(|definition| {
+                    json!({
+                        "uri": uri,
+                        "range": definition.selection_range.to_lsp(self.encoding),
+                    })
+                })
+                .collect(),
+        ))
     }
 
-    fn emacs_location(&self, name: &str, space: Space) -> Option<Value> {
+    fn emacs_location(&self, here: Option<View<'_>>, name: &str, space: Space) -> Option<Value> {
         let catalog = self.catalog?;
         let source = match space {
             Space::Function => catalog.function_source(name),
@@ -877,41 +973,7 @@ impl<'a> World<'a> {
             _ => Source::Unknown,
         };
         match source {
-            Source::Lisp(path) => {
-                let cache = self.cache?;
-                let openable = catalog.openable(&path, cache).ok()?;
-                let parsed = self.parsed(&openable)?;
-                let lines = self.lines(&parsed.text);
-                let found: Vec<&Definition> = parsed
-                    .analysis
-                    .definitions
-                    .iter()
-                    .filter(|definition| definition.name == name && definition.space == space)
-                    .collect();
-                let best: Vec<&&Definition> = found
-                    .iter()
-                    .filter(|definition| !definition.declaration)
-                    .collect();
-                let chosen: Vec<&Definition> = if best.is_empty() {
-                    found.clone()
-                } else {
-                    best.into_iter().copied().collect()
-                };
-                let ranges: Vec<(usize, usize)> = if chosen.is_empty() {
-                    vec![(0, 0)]
-                } else {
-                    chosen
-                        .iter()
-                        .map(|definition| definition.selection)
-                        .collect()
-                };
-                Some(Value::Array(
-                    ranges
-                        .into_iter()
-                        .map(|(start, end)| json!({"uri": parsed.uri, "range": lines.range(start, end)}))
-                        .collect(),
-                ))
-            }
+            Source::Lisp(path) => self.library_locations(catalog, &path, name, space),
             Source::C {
                 path: Some(path), ..
             } => {
@@ -922,7 +984,12 @@ impl<'a> World<'a> {
                 Some(json!([{"uri": uri, "range": lines.range(start, end)}]))
             }
             Source::C { path: None, .. } => Some(json!([])),
-            Source::Unknown => None,
+            Source::Unknown => {
+                let view = here?;
+                let libraries = self.required_libraries(view);
+                let (library, _) = Self::find_library_definition(&libraries, name, space, false)?;
+                self.library_locations(catalog, &library.path, name, space)
+            }
         }
     }
 
@@ -978,7 +1045,9 @@ impl<'a> World<'a> {
                 }
             }
             for file in &closed {
-                if file.uri == view.uri {
+                if file.uri == view.uri
+                    || file.path.extension().and_then(|ext| ext.to_str()) == Some("elc")
+                {
                     continue;
                 }
                 for definition in &file.definitions {
@@ -1003,7 +1072,9 @@ impl<'a> World<'a> {
                     return Value::Array(found);
                 }
             }
-            if !wanted && let Some(found) = self.emacs_location(&target.name, target.space) {
+            if !wanted
+                && let Some(found) = self.emacs_location(Some(view), &target.name, target.space)
+            {
                 if found.as_array().is_some_and(|list| !list.is_empty()) {
                     return found;
                 }
@@ -1506,9 +1577,32 @@ impl<'a> World<'a> {
         let loaded = self.load_view(uri)?;
         let view = loaded.as_view();
         let lines = self.lines(view.text);
+        let libraries = self.required_libraries(view);
+        let mut library_kinds = HashMap::new();
+        let mut library_variables = HashSet::new();
+        for library in &libraries {
+            for definition in &library.definitions {
+                if definition.declaration {
+                    continue;
+                }
+                match definition.space {
+                    Space::Function => {
+                        library_kinds
+                            .entry(definition.name.clone())
+                            .or_insert_with(|| kind_from_kind_name(&definition.kind));
+                    }
+                    Space::Value => {
+                        library_variables.insert(definition.name.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
         let env = SemanticEnv {
             catalog: self.catalog,
             workspace: self.workspace_kinds(),
+            library_kinds,
+            library_variables,
         };
         let tokens = semantic::roles(view.text, view.analysis, &env);
         let mut data = Vec::new();
@@ -1680,6 +1774,23 @@ impl<'a> World<'a> {
             }
         }
         if let Some(catalog) = self.catalog {
+            for library in self.required_libraries(view) {
+                for definition in &library.definitions {
+                    if definition.declaration {
+                        continue;
+                    }
+                    match definition.space {
+                        Space::Function if wants_functions => {
+                            add(&definition.name, 3, 3, "function", "emacs")
+                        }
+                        Space::Value if wants_variables => {
+                            let kind = if definition.kind == "defconst" { 21 } else { 6 };
+                            add(&definition.name, kind, 3, "variable", "emacs")
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if wants_functions {
                 for function in &catalog.data.functions {
                     let kind = if function.kind == "special-form" {
@@ -1923,6 +2034,8 @@ impl<'a> World<'a> {
 struct SemanticEnv<'a> {
     catalog: Option<&'a Catalog>,
     workspace: HashMap<String, Kind>,
+    library_kinds: HashMap<String, Kind>,
+    library_variables: HashSet<String>,
 }
 
 impl semantic::Environment for SemanticEnv<'_> {
@@ -1931,12 +2044,14 @@ impl semantic::Environment for SemanticEnv<'_> {
             .get(name)
             .copied()
             .or_else(|| self.catalog?.kind(name))
+            .or_else(|| self.library_kinds.get(name).copied())
     }
 
     fn special(&self, name: &str) -> bool {
         self.catalog
             .and_then(|catalog| catalog.variable(name))
             .is_some_and(|variable| variable.special)
+            || self.library_variables.contains(name)
     }
 
     fn knows_everything(&self) -> bool {
@@ -1949,9 +2064,12 @@ impl semantic::Environment for SemanticEnv<'_> {
         };
         match space {
             Space::Function => {
-                !self.workspace.contains_key(name) && catalog.function(name).is_some()
+                !self.workspace.contains_key(name)
+                    && (catalog.function(name).is_some() || self.library_kinds.contains_key(name))
             }
-            Space::Value => catalog.variable(name).is_some(),
+            Space::Value => {
+                catalog.variable(name).is_some() || self.library_variables.contains(name)
+            }
             _ => false,
         }
     }

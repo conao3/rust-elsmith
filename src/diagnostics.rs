@@ -238,6 +238,10 @@ pub(crate) fn collect<'a>(world: &World<'a>, view: View<'a>) -> (Vec<Diagnostic>
         .collect();
     let open_views = world.open_views();
     let open_paths = world.open_paths();
+    let libraries = world
+        .catalog
+        .map(|catalog| catalog.required_libraries(&view.analysis.referenced_libraries()))
+        .unwrap_or_default();
     let mut symbols = HashMap::new();
     for occurrence in &view.analysis.occurrences {
         if !occurrence.certain
@@ -252,7 +256,8 @@ pub(crate) fn collect<'a>(world: &World<'a>, view: View<'a>) -> (Vec<Diagnostic>
         let name = occurrence.name.as_str();
         let space = occurrence.space;
         let (info, require) = symbols.entry((name, space)).or_insert_with(|| {
-            let info = world.diagnostic_symbol(view, name, space, &open_views, &open_paths);
+            let info =
+                world.diagnostic_symbol(view, name, space, &open_views, &open_paths, &libraries);
             let require = info
                 .as_ref()
                 .and_then(|info| info.feature)

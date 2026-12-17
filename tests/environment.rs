@@ -814,3 +814,162 @@ fn real_emacs_catalog_jumps_into_the_stdlib_cache() {
     let hover = by_id(&replies, 12)["contents"]["value"].as_str().unwrap();
     assert!(hover.contains("(seq-filter PRED SEQUENCE)"), "{hover}");
 }
+
+#[test]
+fn required_builtin_el_gz_and_elc_only_libraries_resolve_symbols() {
+    let install = Install::new();
+    let hidden_src = "(require 'fake-trans)\n\
+                      (defvar fake-hidden-var 42 \"Hidden variable.\")\n\
+                      (defun fake-hidden-fn (a b)\n  \"Hidden helper.\"\n  (+ a b))\n\
+                      (provide 'fake-hidden)\n";
+    let trans_src = "(defun fake-trans-fn (x)\n  \"Transitive helper.\"\n  x)\n\
+                     (provide 'fake-trans)\n";
+    let elc_only = b";ELC\x17\0\0\0\n\
+                     (defalias 'fake-elc-fn #[514 \"\" [] 2])\n\
+                     (defvar fake-elc-var 1)\n\
+                     (provide 'fake-elc)\n";
+    fs::write(
+        install.lisp.join("emacs-lisp/fake-hidden.el.gz"),
+        gzip(hidden_src),
+    )
+    .unwrap();
+    fs::write(
+        install.lisp.join("emacs-lisp/fake-trans.el.gz"),
+        gzip(trans_src),
+    )
+    .unwrap();
+    fs::write(install.lisp.join("emacs-lisp/fake-elc.elc"), elc_only).unwrap();
+
+    let text = ";;; check.el --- Check -*- lexical-binding: t -*-\n\
+                (require 'fake-hidden)\n\
+                (require 'fake-elc)\n\
+                (defun check-run ()\n\
+                  (fake-hidden-fn 1 2)\n\
+                  (fake-trans-fn fake-hidden-var)\n\
+                  (fake-elc-fn 1 2)\n\
+                  fake-elc-var)\n";
+    let file = install.uri("check.el");
+    let doc = json!({"uri": file});
+    let mut messages = initialize(
+        &install.workspace,
+        json!({
+            "textDocument": {
+                "diagnostic": {},
+                "hover": {"contentFormat": ["markdown"]}
+            }
+        }),
+    )
+    .to_vec();
+    messages.push(open(&file, text));
+    messages.push(request(
+        10,
+        "textDocument/hover",
+        json!({"textDocument": doc, "position": at(text, "fake-hidden-fn 1")}),
+    ));
+    messages.push(request(
+        11,
+        "textDocument/definition",
+        json!({"textDocument": doc, "position": at(text, "fake-hidden-fn 1")}),
+    ));
+    messages.push(request(
+        12,
+        "textDocument/hover",
+        json!({"textDocument": doc, "position": at(text, "fake-elc-fn 1")}),
+    ));
+    messages.push(request(
+        13,
+        "textDocument/diagnostic",
+        json!({"textDocument": doc}),
+    ));
+    messages.extend(finish());
+    let (_, replies) = install.session(Some(&install.emacs), &messages);
+    let hover = by_id(&replies, 10)["contents"]["value"].as_str().unwrap();
+    assert!(hover.contains("(fake-hidden-fn A B)"), "{hover}");
+    assert!(hover.contains("Hidden helper."), "{hover}");
+    let def = by_id(&replies, 11);
+    let target = def[0]["uri"].as_str().unwrap();
+    assert!(target.ends_with("emacs-lisp/fake-hidden.el"), "{target}");
+    assert_eq!(range_text(target, &def[0]["range"]), "fake-hidden-fn");
+    let elc_hover = by_id(&replies, 12)["contents"]["value"].as_str().unwrap();
+    assert!(elc_hover.contains("(fake-elc-fn ARG1 ARG2)"), "{elc_hover}");
+    let diagnostics = by_id(&replies, 13)["items"].as_array().unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn real_emacs_required_eglot_symbols_resolve_without_unbound_warnings() {
+    let Some(emacs) = system_emacs() else {
+        eprintln!("skipped: no emacs on PATH");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let text = ";;; -*- lexical-binding: t -*-\n\
+                (require 'eglot)\n\
+                (setq eglot-server-programs nil)\n\
+                (defun demo-eglot ()\n\
+                  (list eglot-server-programs\n\
+                        (eglot-current-server)\n\
+                        (eglot--connect nil nil nil nil nil)))\n";
+    let uri = url::Url::from_file_path(workspace.join("demo.el"))
+        .unwrap()
+        .to_string();
+    let doc = json!({"uri": uri});
+    let mut messages = initialize(
+        &workspace,
+        json!({
+            "textDocument": {
+                "diagnostic": {},
+                "hover": {"contentFormat": ["markdown"]}
+            }
+        }),
+    )
+    .to_vec();
+    messages.push(open(&uri, text));
+    messages.push(request(
+        10,
+        "textDocument/hover",
+        json!({"textDocument": doc, "position": at(text, "eglot--connect")}),
+    ));
+    messages.push(request(
+        11,
+        "textDocument/definition",
+        json!({"textDocument": doc, "position": at(text, "eglot--connect")}),
+    ));
+    messages.push(request(
+        12,
+        "textDocument/diagnostic",
+        json!({"textDocument": doc}),
+    ));
+    messages.extend(finish());
+    let mut child = binary()
+        .args(["server", "run-server", "--emacs"])
+        .arg(&emacs)
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("ELSMITH_CONFIG_DIR", root.join("config"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        for message in &messages {
+            send(&mut input, &serde_json::to_vec(message).unwrap());
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies = responses(&output.stdout);
+    let hover = by_id(&replies, 10)["contents"]["value"].as_str().unwrap();
+    assert!(hover.contains("eglot--connect"), "{hover}");
+    assert!(hover.contains("progmodes/eglot.el"), "{hover}");
+    let def = by_id(&replies, 11);
+    let target = def[0]["uri"].as_str().unwrap();
+    assert!(target.ends_with("progmodes/eglot.el"), "{target}");
+    assert_eq!(range_text(target, &def[0]["range"]), "eglot--connect");
+    let diagnostics = by_id(&replies, 12)["items"].as_array().unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

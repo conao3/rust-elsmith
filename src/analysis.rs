@@ -253,6 +253,7 @@ pub struct Analysis {
     pub ampersands: Vec<(usize, usize)>,
     pub symbols: Vec<(usize, usize, &'static str)>,
     pub(crate) imports: Vec<Import>,
+    pub(crate) library_hints: Vec<String>,
     pub(crate) calls: Vec<usize>,
     pub(crate) unmodeled_calls: Vec<(usize, (usize, usize))>,
     pub(crate) keyword_binders: HashSet<usize>,
@@ -1316,6 +1317,9 @@ impl<'a> Walker<'a> {
                 }
             }
             "declare-function" => {
+                if let Some(file) = arg(1).and_then(|form| self.literal_file(form)) {
+                    self.out.library_hints.push(file);
+                }
                 if let Some(name) = arg(0) {
                     self.define(
                         name,
@@ -1373,6 +1377,11 @@ impl<'a> Walker<'a> {
                 self.body(rest);
             }
             "featurep" | "with-eval-after-load" | "eval-after-load" | "unload-feature" => {
+                if matches!(head.as_str(), "with-eval-after-load" | "eval-after-load")
+                    && let Some(file) = arg(0).and_then(|form| self.literal_file(form))
+                {
+                    self.out.library_hints.push(file);
+                }
                 if let Some(feature) = arg(0) {
                     self.space_value(feature, Space::Feature);
                 }
@@ -2242,6 +2251,43 @@ pub fn analyze(text: &str, tree: &Tree) -> Analysis {
 }
 
 impl Analysis {
+    pub(crate) fn referenced_libraries(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut push = |raw: &str| {
+            let trimmed = raw
+                .strip_suffix(".el.gz")
+                .or_else(|| raw.strip_suffix(".elc.gz"))
+                .or_else(|| raw.strip_suffix(".elc"))
+                .or_else(|| raw.strip_suffix(".el"))
+                .unwrap_or(raw);
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                out.push(trimmed.to_owned());
+            }
+            if let Some((_, tail)) = trimmed.rsplit_once('/')
+                && !tail.is_empty()
+                && seen.insert(tail.to_owned())
+            {
+                out.push(tail.to_owned());
+            }
+        };
+        for import in &self.imports {
+            if let Some(feature) = &import.feature {
+                push(feature);
+            }
+            push(&import.file);
+        }
+        for occurrence in &self.occurrences {
+            if occurrence.space == Space::Feature && occurrence.role == Role::Reference {
+                push(&occurrence.name);
+            }
+        }
+        for hint in &self.library_hints {
+            push(hint);
+        }
+        out
+    }
+
     pub fn occurrence_at(&self, offset: usize) -> Option<&Occurrence> {
         self.occurrences
             .iter()

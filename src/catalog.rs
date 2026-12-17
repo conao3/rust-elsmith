@@ -1,18 +1,27 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::analysis::{Form, Space, analyze, forms};
+use crate::intel::{definition_usage_and_doc_span, string_value};
+use crate::position;
+use crate::syntax::{Kind as Syntax, Tree};
+use crate::workspace::{IndexedPosition, IndexedRange};
+
 pub const SCHEMA: u32 = 2;
 const EXTRACTOR: &str = include_str!("catalog/extract.el");
 const TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_LIBRARY_BYTES: usize = 8 << 20;
+const MAX_REQUIRED_LIBRARIES: usize = 128;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Function {
@@ -76,6 +85,26 @@ pub enum Source {
     Unknown,
 }
 
+#[derive(Clone, Debug)]
+pub struct LibraryDefinition {
+    pub name: String,
+    pub space: Space,
+    pub kind: String,
+    pub declaration: bool,
+    pub selection: (usize, usize),
+    pub selection_range: IndexedRange,
+    pub usage: Option<String>,
+    pub doc: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LibrarySummary {
+    pub path: PathBuf,
+    pub source_path: Option<PathBuf>,
+    pub definitions: Vec<LibraryDefinition>,
+    pub requires: Vec<String>,
+}
+
 pub struct Catalog {
     pub emacs: PathBuf,
     pub key: String,
@@ -84,6 +113,8 @@ pub struct Catalog {
     functions: HashMap<String, usize>,
     variables: HashMap<String, usize>,
     libraries: HashMap<String, PathBuf>,
+    preloaded: HashSet<String>,
+    library_cache: Mutex<HashMap<PathBuf, Option<Arc<LibrarySummary>>>>,
 }
 
 #[derive(Debug)]
@@ -284,7 +315,21 @@ impl Catalog {
             .enumerate()
             .map(|(index, variable)| (variable.name.clone(), index))
             .collect();
-        let mut libraries = HashMap::new();
+        let mut libraries: HashMap<String, PathBuf> = HashMap::new();
+        let rank_of = |path: &Path| -> u8 {
+            let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+                return 0;
+            };
+            if name.ends_with(".el") {
+                3
+            } else if name.ends_with(".el.gz") {
+                2
+            } else if name.ends_with(".elc") {
+                1
+            } else {
+                0
+            }
+        };
         for dir in &data.load_path {
             let Ok(entries) = fs::read_dir(dir) else {
                 continue;
@@ -299,15 +344,16 @@ impl Catalog {
                 };
                 let stem = file
                     .strip_suffix(".el.gz")
-                    .or_else(|| file.strip_suffix(".el"));
+                    .or_else(|| file.strip_suffix(".el"))
+                    .or_else(|| file.strip_suffix(".elc"));
                 if let Some(stem) = stem {
-                    let plain = file.ends_with(".el");
+                    let rank = rank_of(&path);
                     match libraries.entry(stem.to_owned()) {
                         std::collections::hash_map::Entry::Vacant(slot) => {
                             slot.insert(path);
                         }
                         std::collections::hash_map::Entry::Occupied(mut slot) => {
-                            if plain && slot.get().parent() == path.parent() {
+                            if rank > rank_of(slot.get()) && slot.get().parent() == path.parent() {
                                 slot.insert(path);
                             }
                         }
@@ -315,6 +361,7 @@ impl Catalog {
                 }
             }
         }
+        let preloaded: HashSet<String> = data.features.iter().cloned().collect();
         Self {
             emacs,
             key,
@@ -323,6 +370,8 @@ impl Catalog {
             functions,
             variables,
             libraries,
+            preloaded,
+            library_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -412,6 +461,56 @@ impl Catalog {
         self.libraries.get(name).map(PathBuf::as_path)
     }
 
+    pub fn library_summary_at(&self, path: &Path) -> Option<Arc<LibrarySummary>> {
+        if let Some(cached) = self.library_cache.lock().ok()?.get(path) {
+            return cached.clone();
+        }
+        let summary = read_library_summary(path).map(Arc::new);
+        if let Ok(mut cache) = self.library_cache.lock() {
+            cache.insert(path.to_owned(), summary.clone());
+        }
+        summary
+    }
+
+    pub fn library_summary(&self, name: &str) -> Option<Arc<LibrarySummary>> {
+        let path = self.libraries.get(name).cloned().or_else(|| {
+            let stem = name.rsplit('/').next()?;
+            self.libraries.get(stem).cloned()
+        })?;
+        self.library_summary_at(&path)
+    }
+
+    pub fn required_libraries(&self, seeds: &[String]) -> Vec<Arc<LibrarySummary>> {
+        if seeds.is_empty() {
+            return Vec::new();
+        }
+        let mut queue: VecDeque<String> = seeds.iter().cloned().collect();
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+        let mut out = Vec::new();
+        while let Some(name) = queue.pop_front() {
+            if out.len() >= MAX_REQUIRED_LIBRARIES {
+                break;
+            }
+            if !seen_names.insert(name.clone()) || self.preloaded.contains(&name) {
+                continue;
+            }
+            let Some(summary) = self.library_summary(&name) else {
+                continue;
+            };
+            if !seen_paths.insert(summary.path.clone()) {
+                continue;
+            }
+            for req in &summary.requires {
+                if !seen_names.contains(req) && !self.preloaded.contains(req) {
+                    queue.push_back(req.clone());
+                }
+            }
+            out.push(summary);
+        }
+        out
+    }
+
     fn lisp_source(&self, file: &str) -> Option<PathBuf> {
         let path = Path::new(file);
         if path.is_absolute() {
@@ -486,6 +585,12 @@ impl Catalog {
     }
 
     pub fn openable(&self, source: &Path, cache: &Path) -> io::Result<PathBuf> {
+        if source.extension().and_then(OsStr::to_str) == Some("elc") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Byte-compiled files cannot be opened as Lisp source",
+            ));
+        }
         let Some(name) = source.to_str().and_then(|text| text.strip_suffix(".gz")) else {
             return Ok(source.to_owned());
         };
@@ -515,6 +620,469 @@ impl Catalog {
         write_atomic(&target, &text, 0o444)?;
         Ok(target)
     }
+}
+
+pub(crate) fn read_library_text(path: &Path) -> Option<String> {
+    let file_name = path.file_name().and_then(OsStr::to_str)?;
+    let bytes = if file_name.ends_with(".el.gz") {
+        let mut out = Vec::new();
+        let file = fs::File::open(path).ok()?;
+        flate2::read::GzDecoder::new(file)
+            .take((MAX_LIBRARY_BYTES + 1) as u64)
+            .read_to_end(&mut out)
+            .ok()?;
+        if out.len() > MAX_LIBRARY_BYTES {
+            return None;
+        }
+        out
+    } else if file_name.ends_with(".el") {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_LIBRARY_BYTES as u64 {
+            return None;
+        }
+        fs::read(path).ok()?
+    } else {
+        return None;
+    };
+    String::from_utf8(bytes).ok()
+}
+
+fn read_library_summary(path: &Path) -> Option<LibrarySummary> {
+    let file_name = path.file_name().and_then(OsStr::to_str)?;
+    if file_name.ends_with(".elc") {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_LIBRARY_BYTES as u64 {
+            return None;
+        }
+        let bytes = fs::read(path).ok()?;
+        let (definitions, requires) = summarize_elc(&bytes);
+        return Some(LibrarySummary {
+            path: path.to_owned(),
+            source_path: None,
+            definitions,
+            requires,
+        });
+    }
+    let text = read_library_text(path)?;
+    Some(summarize_source_library(path, &text))
+}
+
+fn summarize_source_library(path: &Path, text: &str) -> LibrarySummary {
+    let tree = Tree::parse_str(text);
+    let analysis = analyze(text, &tree);
+    let line_ranges: Vec<(usize, usize)> = position::line_ranges(text).collect();
+    let mut definitions: Vec<LibraryDefinition> = analysis
+        .definitions
+        .iter()
+        .map(|definition| {
+            let (usage, doc_span) = definition_usage_and_doc_span(text, &tree, definition);
+            let doc = doc_span.map(|(start, end)| string_value(&text[start..end]));
+            LibraryDefinition {
+                name: definition.name.clone(),
+                space: definition.space,
+                kind: definition.kind.clone(),
+                declaration: definition.declaration,
+                selection: definition.selection,
+                selection_range: IndexedRange::from_ranges(
+                    text,
+                    &line_ranges,
+                    definition.selection,
+                ),
+                usage,
+                doc,
+            }
+        })
+        .collect();
+    definitions.shrink_to_fit();
+    let mut seen = HashSet::new();
+    let mut requires = Vec::new();
+    for import in &analysis.imports {
+        let target = import.feature.as_deref().unwrap_or(&import.file);
+        let stem = target
+            .strip_suffix(".el.gz")
+            .or_else(|| target.strip_suffix(".elc"))
+            .or_else(|| target.strip_suffix(".el"))
+            .unwrap_or(target);
+        if !stem.is_empty() && seen.insert(stem.to_owned()) {
+            requires.push(stem.to_owned());
+        }
+    }
+    requires.shrink_to_fit();
+    LibrarySummary {
+        path: path.to_owned(),
+        source_path: Some(path.to_owned()),
+        definitions,
+        requires,
+    }
+}
+
+fn zero_range() -> IndexedRange {
+    let pos = IndexedPosition {
+        line: 0,
+        utf8: 0,
+        utf16: 0,
+        utf32: 0,
+    };
+    IndexedRange {
+        start: pos,
+        end: pos,
+    }
+}
+
+fn elc_symbol(form: &Form, bytes: &[u8]) -> Option<String> {
+    match form {
+        Form::Atom {
+            kind: Syntax::Symbol,
+            start,
+            end,
+        } => std::str::from_utf8(&bytes[*start..*end])
+            .ok()
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn elc_number(form: &Form, bytes: &[u8]) -> Option<i64> {
+    match form {
+        Form::Atom {
+            kind: Syntax::Number,
+            start,
+            end,
+        } => std::str::from_utf8(&bytes[*start..*end]).ok()?.parse().ok(),
+        _ => None,
+    }
+}
+
+fn elc_lazy_doc(bytes: &[u8], form: &Form) -> Option<String> {
+    // Match `(#$ . OFFSET)` lazy docstring references in `.elc` files.
+    let items = form.items()?;
+    let [first, second, third] = items else {
+        return None;
+    };
+    if !matches!(
+        first,
+        Form::Atom {
+            kind: Syntax::Atom,
+            start,
+            end
+        } if &bytes[*start..*end] == b"#$"
+    ) || !matches!(
+        second,
+        Form::Atom {
+            kind: Syntax::Dot,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let offset = usize::try_from(elc_number(third, bytes)?).ok()?;
+    let rest = bytes.get(offset..)?;
+    // `#@N <doc>\x1f`: skip the `#@N ` prefix or read until `\x1f`.
+    let start = if let Some(after) = rest.strip_prefix(b"#@") {
+        let digits = after.iter().take_while(|b| b.is_ascii_digit()).count();
+        let after_digits = after.get(digits..)?;
+        if after_digits.first() == Some(&b' ') {
+            2 + digits + 1
+        } else {
+            2 + digits
+        }
+    } else {
+        0
+    };
+    let tail = rest.get(start..)?;
+    let end = tail.iter().position(|&b| b == 0x1f)?;
+    Some(String::from_utf8_lossy(&tail[..end]).into_owned())
+}
+
+fn split_elc_doc(name: &str, raw: String) -> (Option<String>, Option<String>) {
+    if let Some((body, fn_line)) = raw.rsplit_once("\n\n(fn") {
+        let usage = fn_line.trim().strip_suffix(')').map(|args| {
+            let args = args.trim();
+            if args.is_empty() {
+                format!("({name})")
+            } else {
+                format!("({name} {args})")
+            }
+        });
+        let doc = (!body.trim().is_empty()).then(|| body.to_owned());
+        return (usage, doc);
+    }
+    if let Some(fn_line) = raw.trim().strip_prefix("(fn") {
+        let usage = fn_line.strip_suffix(')').map(|args| {
+            let args = args.trim();
+            if args.is_empty() {
+                format!("({name})")
+            } else {
+                format!("({name} {args})")
+            }
+        });
+        return (usage, None);
+    }
+    (None, (!raw.trim().is_empty()).then_some(raw))
+}
+
+fn bytecode_usage(name: &str, bits: i64) -> Option<String> {
+    if bits < 0 {
+        return None;
+    }
+    let min = (bits & 0x7f) as usize;
+    let max_nonrest = ((bits >> 8) & 0x7f) as usize;
+    let has_rest = (bits & 0x80) != 0;
+    if max_nonrest < min || max_nonrest > 64 {
+        return None;
+    }
+    let mut parts = vec![name.to_owned()];
+    for i in 1..=min {
+        parts.push(format!("ARG{i}"));
+    }
+    if max_nonrest > min {
+        parts.push("&optional".to_owned());
+        for i in (min + 1)..=max_nonrest {
+            parts.push(format!("ARG{i}"));
+        }
+    }
+    if has_rest {
+        parts.push("&rest".to_owned());
+        parts.push("ARGS".to_owned());
+    }
+    Some(format!("({})", parts.join(" ")))
+}
+
+fn elc_bytecode_details(
+    name: &str,
+    form: &Form,
+    bytes: &[u8],
+) -> (&'static str, Option<String>, Option<String>) {
+    let mut is_macro = false;
+    let vector = match form {
+        Form::Vector { items, .. } => Some(items.as_slice()),
+        Form::Prefixed {
+            prefix: Syntax::Quote,
+            inner: Some(inner),
+            ..
+        } => match inner.as_ref() {
+            Form::List { items, .. }
+                if items
+                    .first()
+                    .and_then(|head| elc_symbol(head, bytes))
+                    .as_deref()
+                    == Some("macro") =>
+            {
+                is_macro = true;
+                items.last().and_then(|tail| match tail {
+                    Form::Vector { items, .. } => Some(items.as_slice()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        },
+        Form::List { items, .. }
+            if items
+                .first()
+                .and_then(|head| elc_symbol(head, bytes))
+                .is_some_and(|head| matches!(head.as_str(), "cons" | "list"))
+                && items
+                    .get(1)
+                    .and_then(Form::quoted)
+                    .and_then(|sym| elc_symbol(sym, bytes))
+                    .as_deref()
+                    == Some("macro") =>
+        {
+            is_macro = true;
+            items.get(2).and_then(|tail| match tail {
+                Form::Vector { items, .. } => Some(items.as_slice()),
+                _ => None,
+            })
+        }
+        _ => None,
+    };
+    let kind = if is_macro { "defmacro" } else { "defun" };
+    let Some(items) = vector else {
+        return (kind, None, None);
+    };
+    let doc_raw = items.get(4).and_then(|item| match item {
+        Form::Atom {
+            kind: Syntax::String,
+            start,
+            end,
+        } => std::str::from_utf8(&bytes[*start..*end])
+            .ok()
+            .map(string_value),
+        other => elc_lazy_doc(bytes, other),
+    });
+    let (doc_usage, doc) = match doc_raw {
+        Some(raw) => split_elc_doc(name, raw),
+        None => (None, None),
+    };
+    let usage = doc_usage.or_else(|| {
+        items
+            .first()
+            .and_then(|first| elc_number(first, bytes))
+            .and_then(|bits| bytecode_usage(name, bits))
+    });
+    (kind, usage, doc)
+}
+
+pub(crate) fn summarize_elc(bytes: &[u8]) -> (Vec<LibraryDefinition>, Vec<String>) {
+    let tree = Tree::parse(bytes);
+    let mut definitions = Vec::new();
+    let mut seen_defs: HashSet<(String, Space)> = HashSet::new();
+    let mut requires = Vec::new();
+    let mut seen_reqs = HashSet::new();
+    let mut push_def =
+        |name: String, space: Space, kind: &str, usage: Option<String>, doc: Option<String>| {
+            if !name.is_empty() && seen_defs.insert((name.clone(), space)) {
+                definitions.push(LibraryDefinition {
+                    name,
+                    space,
+                    kind: kind.to_owned(),
+                    declaration: false,
+                    selection: (0, 0),
+                    selection_range: zero_range(),
+                    usage,
+                    doc,
+                });
+            }
+        };
+    let mut push_req = |name: String| {
+        if !name.is_empty() && seen_reqs.insert(name.clone()) {
+            requires.push(name);
+        }
+    };
+    for form in forms(&tree) {
+        let Some(items) = form.items() else {
+            continue;
+        };
+        let Some(head) = items.first().and_then(|head| elc_symbol(head, bytes)) else {
+            continue;
+        };
+        match head.as_str() {
+            "defalias" | "fset" => {
+                if let Some(name) = items
+                    .get(1)
+                    .and_then(Form::quoted)
+                    .and_then(|sym| elc_symbol(sym, bytes))
+                {
+                    let (kind, usage, mut doc) =
+                        items.get(2).map_or(("defun", None, None), |val| {
+                            elc_bytecode_details(&name, val, bytes)
+                        });
+                    if doc.is_none()
+                        && let Some(extra) = items.get(3)
+                    {
+                        doc = match extra {
+                            Form::Atom {
+                                kind: Syntax::String,
+                                start,
+                                end,
+                            } => std::str::from_utf8(&bytes[*start..*end])
+                                .ok()
+                                .map(string_value),
+                            other => elc_lazy_doc(bytes, other),
+                        };
+                    }
+                    push_def(name, Space::Function, kind, usage, doc);
+                }
+            }
+            "defvar" | "defconst" | "defvar-local" => {
+                if let Some(name) = items.get(1).and_then(|sym| elc_symbol(sym, bytes)) {
+                    let doc = items.get(3).and_then(|item| match item {
+                        Form::Atom {
+                            kind: Syntax::String,
+                            start,
+                            end,
+                        } => std::str::from_utf8(&bytes[*start..*end])
+                            .ok()
+                            .map(string_value),
+                        other => elc_lazy_doc(bytes, other),
+                    });
+                    push_def(name, Space::Value, &head, None, doc);
+                }
+            }
+            "custom-declare-variable" => {
+                if let Some(name) = items
+                    .get(1)
+                    .and_then(Form::quoted)
+                    .and_then(|sym| elc_symbol(sym, bytes))
+                {
+                    let doc = items.get(3).and_then(|item| match item {
+                        Form::Atom {
+                            kind: Syntax::String,
+                            start,
+                            end,
+                        } => std::str::from_utf8(&bytes[*start..*end])
+                            .ok()
+                            .map(string_value),
+                        other => elc_lazy_doc(bytes, other),
+                    });
+                    push_def(name, Space::Value, "defcustom", None, doc);
+                }
+            }
+            "provide" => {
+                if let Some(name) = items
+                    .get(1)
+                    .and_then(Form::quoted)
+                    .and_then(|sym| elc_symbol(sym, bytes))
+                {
+                    push_def(name, Space::Feature, "provide", None, None);
+                }
+            }
+            "require" => {
+                if let Some(name) = items
+                    .get(1)
+                    .and_then(Form::quoted)
+                    .and_then(|sym| elc_symbol(sym, bytes))
+                {
+                    push_req(name);
+                }
+            }
+            "byte-code" => {
+                if let Some(Form::Vector { items: consts, .. }) = items.get(2) {
+                    let mut i = 0;
+                    while i + 1 < consts.len() {
+                        if let Some(sym) = elc_symbol(&consts[i], bytes) {
+                            match sym.as_str() {
+                                "custom-declare-variable" => {
+                                    if let Some(name) = elc_symbol(&consts[i + 1], bytes) {
+                                        push_def(name, Space::Value, "defcustom", None, None);
+                                        i += 2;
+                                        continue;
+                                    }
+                                }
+                                "defvaralias" => {
+                                    if let Some(name) = elc_symbol(&consts[i + 1], bytes) {
+                                        push_def(name, Space::Value, "defvaralias", None, None);
+                                        i += 2;
+                                        continue;
+                                    }
+                                }
+                                "defalias" => {
+                                    if let Some(name) = elc_symbol(&consts[i + 1], bytes) {
+                                        push_def(name, Space::Function, "defalias", None, None);
+                                        i += 2;
+                                        continue;
+                                    }
+                                }
+                                "provide" => {
+                                    if let Some(name) = elc_symbol(&consts[i + 1], bytes) {
+                                        push_def(name, Space::Feature, "provide", None, None);
+                                        i += 2;
+                                        continue;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    definitions.shrink_to_fit();
+    requires.shrink_to_fit();
+    (definitions, requires)
 }
 
 pub fn c_definition(text: &str, name: &str, variable: bool) -> Option<(usize, usize)> {
@@ -563,6 +1131,44 @@ mod tests {
         assert_eq!(
             locate_emacs(Some(&fake), None, &[]).unwrap(),
             fs::canonicalize(&fake).unwrap()
+        );
+    }
+
+    #[test]
+    fn summarizes_elc_definitions_docstrings_and_arity() {
+        let elc = b";ELC\x17\0\0\0\n\
+            #@35 Add A and B.\n\n(fn A B &optional C)\x1f\n\
+            (require 'cl-lib)\n\
+            (defvar elc-var 1)\n\
+            (defalias 'elc-add #[770 \"\" [] 3 (#$ . 9)])\n\
+            (defalias 'elc-mac '(macro . #[257 \"\" [] 2]))\n\
+            (byte-code \"\" [custom-declare-variable elc-opt provide elc-demo] 2)\n";
+        let (defs, reqs) = summarize_elc(elc);
+        assert_eq!(reqs, vec!["cl-lib"]);
+        let add = defs
+            .iter()
+            .find(|d| d.name == "elc-add" && d.space == Space::Function)
+            .unwrap();
+        assert_eq!(add.kind, "defun");
+        assert_eq!(add.usage.as_deref(), Some("(elc-add A B &optional C)"));
+        assert_eq!(add.doc.as_deref(), Some("Add A and B."));
+        let mac = defs
+            .iter()
+            .find(|d| d.name == "elc-mac" && d.space == Space::Function)
+            .unwrap();
+        assert_eq!(mac.kind, "defmacro");
+        assert_eq!(mac.usage.as_deref(), Some("(elc-mac ARG1)"));
+        assert!(
+            defs.iter()
+                .any(|d| d.name == "elc-var" && d.space == Space::Value)
+        );
+        assert!(
+            defs.iter()
+                .any(|d| d.name == "elc-opt" && d.space == Space::Value)
+        );
+        assert!(
+            defs.iter()
+                .any(|d| d.name == "elc-demo" && d.space == Space::Feature)
         );
     }
 }
