@@ -21,7 +21,8 @@ pub const SCHEMA: u32 = 2;
 const EXTRACTOR: &str = include_str!("catalog/extract.el");
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_LIBRARY_BYTES: usize = 8 << 20;
-const MAX_REQUIRED_LIBRARIES: usize = 128;
+const MAX_REQUIRED_LIBRARIES: usize = 32;
+const MAX_SUB_LIBRARIES: usize = 8;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Function {
@@ -484,29 +485,55 @@ impl Catalog {
         if seeds.is_empty() {
             return Vec::new();
         }
-        let mut queue: VecDeque<String> = seeds.iter().cloned().collect();
         let mut seen_names: HashSet<String> = HashSet::new();
         let mut seen_paths: HashSet<PathBuf> = HashSet::new();
         let mut out = Vec::new();
-        while let Some(name) = queue.pop_front() {
+        for seed in seeds {
             if out.len() >= MAX_REQUIRED_LIBRARIES {
                 break;
             }
-            if !seen_names.insert(name.clone()) || self.preloaded.contains(&name) {
+            if !seen_names.insert(seed.clone()) || self.preloaded.contains(seed) {
                 continue;
             }
-            let Some(summary) = self.library_summary(&name) else {
+            let Some(summary) = self.library_summary(seed) else {
                 continue;
             };
             if !seen_paths.insert(summary.path.clone()) {
                 continue;
             }
-            for req in &summary.requires {
-                if !seen_names.contains(req) && !self.preloaded.contains(req) {
-                    queue.push_back(req.clone());
-                }
-            }
+            let prefix = format!("{seed}-");
+            let mut sub_queue: VecDeque<String> = summary
+                .requires
+                .iter()
+                .filter(|req| req.starts_with(&prefix))
+                .cloned()
+                .collect();
             out.push(summary);
+            let mut sub_count = 0;
+            while let Some(sub) = sub_queue.pop_front() {
+                if out.len() >= MAX_REQUIRED_LIBRARIES || sub_count >= MAX_SUB_LIBRARIES {
+                    break;
+                }
+                if !seen_names.insert(sub.clone()) || self.preloaded.contains(&sub) {
+                    continue;
+                }
+                let Some(sub_summary) = self.library_summary(&sub) else {
+                    continue;
+                };
+                if !seen_paths.insert(sub_summary.path.clone()) {
+                    continue;
+                }
+                sub_count += 1;
+                for req in &sub_summary.requires {
+                    if req.starts_with(&prefix)
+                        && !seen_names.contains(req)
+                        && !self.preloaded.contains(req)
+                    {
+                        sub_queue.push_back(req.clone());
+                    }
+                }
+                out.push(sub_summary);
+            }
         }
         out
     }

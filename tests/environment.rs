@@ -818,12 +818,12 @@ fn real_emacs_catalog_jumps_into_the_stdlib_cache() {
 #[test]
 fn required_builtin_el_gz_and_elc_only_libraries_resolve_symbols() {
     let install = Install::new();
-    let hidden_src = "(require 'fake-trans)\n\
+    let hidden_src = "(require 'fake-hidden-sub)\n\
                       (defvar fake-hidden-var 42 \"Hidden variable.\")\n\
                       (defun fake-hidden-fn (a b)\n  \"Hidden helper.\"\n  (+ a b))\n\
                       (provide 'fake-hidden)\n";
-    let trans_src = "(defun fake-trans-fn (x)\n  \"Transitive helper.\"\n  x)\n\
-                     (provide 'fake-trans)\n";
+    let sub_src = "(defun fake-hidden-sub-fn (x)\n  \"Submodule helper.\"\n  x)\n\
+                   (provide 'fake-hidden-sub)\n";
     let elc_only = b";ELC\x17\0\0\0\n\
                      (defalias 'fake-elc-fn #[514 \"\" [] 2])\n\
                      (defvar fake-elc-var 1)\n\
@@ -834,8 +834,8 @@ fn required_builtin_el_gz_and_elc_only_libraries_resolve_symbols() {
     )
     .unwrap();
     fs::write(
-        install.lisp.join("emacs-lisp/fake-trans.el.gz"),
-        gzip(trans_src),
+        install.lisp.join("emacs-lisp/fake-hidden-sub.el.gz"),
+        gzip(sub_src),
     )
     .unwrap();
     fs::write(install.lisp.join("emacs-lisp/fake-elc.elc"), elc_only).unwrap();
@@ -845,7 +845,7 @@ fn required_builtin_el_gz_and_elc_only_libraries_resolve_symbols() {
                 (require 'fake-elc)\n\
                 (defun check-run ()\n\
                   (fake-hidden-fn 1 2)\n\
-                  (fake-trans-fn fake-hidden-var)\n\
+                  (fake-hidden-sub-fn fake-hidden-var)\n\
                   (fake-elc-fn 1 2)\n\
                   fake-elc-var)\n";
     let file = install.uri("check.el");
