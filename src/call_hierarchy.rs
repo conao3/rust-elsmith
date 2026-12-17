@@ -1,145 +1,192 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::analysis::{Occurrence, Role, Space, macro_definition};
+use crate::analysis::{Occurrence, Role, Space, analyze, macro_definition};
 use crate::catalog::Kind;
 use crate::intel::{View, World};
 use crate::navigation::Lines;
 use crate::position::Position;
+use crate::syntax::Tree;
+use crate::workspace::{FileIndex, IndexedRange};
 
 type Span = (usize, usize);
 
-#[derive(Clone, Copy)]
-struct Function<'a> {
-    view: View<'a>,
-    name: &'a str,
+#[derive(Clone, Debug)]
+struct Function {
+    uri: String,
+    name: String,
     range: Span,
     selection: Span,
+    lsp_range: Value,
+    lsp_selection: Value,
     binder: Option<usize>,
     body_start: usize,
 }
 
-impl Function<'_> {
-    fn contains(self, offset: usize) -> bool {
+impl Function {
+    fn contains(&self, offset: usize) -> bool {
         self.body_start <= offset && offset < self.range.1
     }
 
-    fn item(self, world: &World) -> Value {
-        let lines = Lines::new(self.view.text, world.encoding);
+    fn item(&self) -> Value {
         json!({
             "name": self.name,
             "kind": 12,
-            "uri": self.view.uri,
-            "range": lines.range(self.range.0, self.range.1),
-            "selectionRange": lines.range(self.selection.0, self.selection.1),
+            "uri": self.uri,
+            "range": self.lsp_range,
+            "selectionRange": self.lsp_selection,
         })
     }
 }
 
+fn callable_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "defun"
+            | "cl-defun"
+            | "defsubst"
+            | "cl-defsubst"
+            | "iter-defun"
+            | "cl-iter-defun"
+            | "cl-defmethod"
+    )
+}
+
+fn view_functions(world: &World, view: View<'_>) -> Vec<Function> {
+    let lines = Lines::new(view.text, world.encoding);
+    let mut items = Vec::new();
+    for def in &view.analysis.definitions {
+        if def.space != Space::Function || def.declaration || !callable_kind(&def.kind) {
+            continue;
+        }
+        items.push(Function {
+            uri: view.uri.to_owned(),
+            name: def.name.clone(),
+            range: def.range,
+            selection: def.selection,
+            lsp_range: lines.range(def.range.0, def.range.1),
+            lsp_selection: lines.range(def.selection.0, def.selection.1),
+            binder: None,
+            body_start: def.range.0,
+        });
+    }
+    for function in &view.analysis.local_functions {
+        let binder = &view.analysis.binders[function.binder];
+        if view
+            .analysis
+            .opaque
+            .iter()
+            .any(|&(start, end)| start <= binder.start && binder.end <= end)
+        {
+            continue;
+        }
+        items.push(Function {
+            uri: view.uri.to_owned(),
+            name: binder.name.clone(),
+            range: function.range,
+            selection: (binder.start, binder.end),
+            lsp_range: lines.range(function.range.0, function.range.1),
+            lsp_selection: lines.range(binder.start, binder.end),
+            binder: Some(function.binder),
+            body_start: function.body_start,
+        });
+    }
+    items
+}
+
 struct Functions<'a> {
-    files: Vec<View<'a>>,
-    by_file: HashMap<&'a str, Vec<Function<'a>>>,
-    globals: HashMap<&'a str, Vec<Function<'a>>>,
-    macros: HashSet<&'a str>,
+    open_views: Vec<View<'a>>,
+    closed_files: Vec<&'a FileIndex>,
+    globals: HashMap<String, Vec<Function>>,
+    macros: HashSet<String>,
 }
 
 impl<'a> Functions<'a> {
     fn new(world: &World<'a>) -> Self {
-        let mut files = world.views();
-        files.sort_unstable_by_key(|view| view.uri);
-        let mut by_file = HashMap::new();
-        let mut globals: HashMap<_, Vec<_>> = HashMap::new();
+        let mut open_views = world.open_views();
+        open_views.sort_unstable_by_key(|view| view.uri);
+        let mut closed_files = world.closed_files();
+        closed_files.sort_unstable_by(|a, b| a.uri.cmp(&b.uri));
+        let mut globals: HashMap<String, Vec<Function>> = HashMap::new();
         let mut macros = HashSet::new();
-        for &view in &files {
-            let mut items = Vec::new();
+        for &view in &open_views {
+            let lines = Lines::new(view.text, world.encoding);
             for def in &view.analysis.definitions {
                 if def.space == Space::Function && macro_definition(&def.kind) {
-                    macros.insert(def.name.as_str());
+                    macros.insert(def.name.clone());
                 }
-                if def.space != Space::Function
-                    || def.declaration
-                    || !matches!(
-                        def.kind.as_str(),
-                        "defun"
-                            | "cl-defun"
-                            | "defsubst"
-                            | "cl-defsubst"
-                            | "iter-defun"
-                            | "cl-iter-defun"
-                            | "cl-defmethod"
-                    )
-                {
+                if def.space != Space::Function || def.declaration || !callable_kind(&def.kind) {
                     continue;
                 }
                 let function = Function {
-                    view,
-                    name: &def.name,
+                    uri: view.uri.to_owned(),
+                    name: def.name.clone(),
                     range: def.range,
                     selection: def.selection,
+                    lsp_range: lines.range(def.range.0, def.range.1),
+                    lsp_selection: lines.range(def.selection.0, def.selection.1),
                     binder: None,
                     body_start: def.range.0,
                 };
-                globals.entry(function.name).or_default().push(function);
-                items.push(function);
+                globals.entry(def.name.clone()).or_default().push(function);
             }
-            for function in &view.analysis.local_functions {
-                let binder = &view.analysis.binders[function.binder];
-                if view
-                    .analysis
-                    .opaque
-                    .iter()
-                    .any(|&(start, end)| start <= binder.start && binder.end <= end)
-                {
+        }
+        for &file in &closed_files {
+            for def in &file.definitions {
+                if def.space == Space::Function && macro_definition(&def.kind) {
+                    macros.insert(def.name.clone());
+                }
+                if def.space != Space::Function || def.declaration || !callable_kind(&def.kind) {
                     continue;
                 }
-                items.push(Function {
-                    view,
-                    name: &binder.name,
-                    range: function.range,
-                    selection: (binder.start, binder.end),
-                    binder: Some(function.binder),
-                    body_start: function.body_start,
-                });
+                let function = Function {
+                    uri: file.uri.clone(),
+                    name: def.name.clone(),
+                    range: def.range,
+                    selection: def.selection,
+                    lsp_range: IndexedRange::to_lsp(def.full_range, world.encoding),
+                    lsp_selection: IndexedRange::to_lsp(def.selection_range, world.encoding),
+                    binder: None,
+                    body_start: def.range.0,
+                };
+                globals.entry(def.name.clone()).or_default().push(function);
             }
-            by_file.insert(view.uri, items);
         }
         Self {
-            files,
-            by_file,
+            open_views,
+            closed_files,
             globals,
             macros,
         }
     }
 
-    fn file(&self, uri: &str) -> &[Function<'a>] {
-        self.by_file.get(uri).map_or(&[], Vec::as_slice)
-    }
-
-    fn target(&self, view: View, occ: &Occurrence) -> Option<Function<'a>> {
+    fn target(
+        &self,
+        view_uri: &str,
+        local_items: &[Function],
+        occ: &Occurrence,
+    ) -> Option<Function> {
         if occ.space != Space::Function || !occ.certain || occ.role == Role::Quoted {
             return None;
         }
         if let Some(id) = occ.binder {
-            return self
-                .file(view.uri)
+            return local_items
                 .iter()
-                .copied()
-                .find(|function| function.binder == Some(id));
+                .find(|function| function.binder == Some(id))
+                .cloned();
         }
         let functions = self.globals.get(occ.name.as_str())?;
-        let mut here = functions
-            .iter()
-            .copied()
-            .filter(|function| function.view.uri == view.uri);
+        let mut here = functions.iter().filter(|function| function.uri == view_uri);
         if let Some(function) = here.next() {
-            return here.next().is_none().then_some(function);
+            return here.next().is_none().then(|| function.clone());
         }
-        (functions.len() == 1).then_some(functions[0])
+        (functions.len() == 1).then(|| functions[0].clone())
     }
 
-    fn calls(&self, world: &World, view: View<'a>) -> Vec<&'a Occurrence> {
+    fn calls<'v>(&self, world: &World, view: View<'v>) -> Vec<&'v Occurrence> {
         let mut opaque = view.analysis.opaque.clone();
         opaque.extend(
             view.analysis
@@ -167,25 +214,27 @@ impl<'a> Functions<'a> {
             .collect()
     }
 
-    fn owner(&self, view: View, offset: usize) -> Option<Function<'a>> {
-        self.file(view.uri)
+    fn owner(local_items: &[Function], offset: usize) -> Option<Function> {
+        local_items
             .iter()
-            .copied()
             .filter(|function| function.contains(offset))
             .min_by_key(|function| function.range.1 - function.range.0)
+            .cloned()
     }
 }
 
 pub(crate) fn prepare(world: &World, uri: &str, position: Position) -> Option<Value> {
-    let view = world.view(uri)?;
+    let loaded = world.load_view(uri)?;
+    let view = loaded.as_view();
     let offset = Lines::new(view.text, world.encoding).offset(position)?;
     let functions = Functions::new(world);
+    let local_items = view_functions(world, view);
     let target = if let Some(occ) = view.analysis.occurrence_at(offset) {
-        functions.target(view, occ)
+        functions.target(view.uri, &local_items, occ)
     } else {
-        functions.owner(view, offset)
+        Functions::owner(&local_items, offset)
     }?;
-    Some(json!([target.item(world)]))
+    Some(json!([target.item()]))
 }
 
 #[derive(Deserialize)]
@@ -204,30 +253,28 @@ struct Selection {
 
 pub(crate) fn calls(world: &World, item: Item, incoming: bool) -> Option<Value> {
     let functions = Functions::new(world);
-    let view = world.view(&item.uri)?;
+    let loaded = world.load_view(&item.uri)?;
+    let view = loaded.as_view();
     let lines = Lines::new(view.text, world.encoding);
     let selection = (
         lines.offset(item.selection_range.start)?,
         lines.offset(item.selection_range.end)?,
     );
-    let selected = functions
-        .file(view.uri)
+    let view_items = view_functions(world, view);
+    let selected = view_items
         .iter()
-        .copied()
-        .find(|function| function.selection == selection && function.name == item.name)?;
-    let selected_key = (selected.view.uri, selected.selection);
-    let mut grouped: BTreeMap<_, (Function<'_>, Vec<Span>)> = BTreeMap::new();
-    let files = if incoming {
-        functions.files.as_slice()
-    } else {
-        std::slice::from_ref(&view)
-    };
-    for &file in files {
+        .find(|function| function.selection == selection && function.name == item.name)?
+        .clone();
+    let selected_key = (selected.uri.clone(), selected.selection);
+    let mut grouped: BTreeMap<(String, Span), (Function, Vec<Value>)> = BTreeMap::new();
+    let mut inspect_view = |file: View<'_>| {
+        let local_items = view_functions(world, file);
+        let file_lines = Lines::new(file.text, world.encoding);
         for occ in functions.calls(world, file) {
-            let Some(owner) = functions.owner(file, occ.start) else {
+            let Some(owner) = Functions::owner(&local_items, occ.start) else {
                 continue;
             };
-            let Some(callee) = functions.target(file, occ) else {
+            let Some(callee) = functions.target(file.uri, &local_items, occ) else {
                 continue;
             };
             let (source, other) = if incoming {
@@ -235,27 +282,49 @@ pub(crate) fn calls(world: &World, item: Item, incoming: bool) -> Option<Value> 
             } else {
                 (owner, callee)
             };
-            if (source.view.uri, source.selection) == selected_key {
+            if (source.uri, source.selection) == selected_key {
                 grouped
-                    .entry((other.view.uri, other.selection))
+                    .entry((other.uri.clone(), other.selection))
                     .or_insert_with(|| (other, Vec::new()))
                     .1
-                    .push((occ.start, occ.end));
+                    .push(file_lines.range(occ.start, occ.end));
+            }
+        }
+    };
+    if !incoming || selected.binder.is_some() {
+        inspect_view(view);
+    } else {
+        for &open in &functions.open_views {
+            inspect_view(open);
+        }
+        for &closed in &functions.closed_files {
+            if let Ok(text) = fs::read_to_string(&closed.path)
+                && closed.may_mention(&text, &selected.name)
+            {
+                let tree = Tree::parse_str(&text);
+                let analysis = analyze(&text, &tree);
+                inspect_view(View {
+                    uri: &closed.uri,
+                    text: &text,
+                    tree: &tree,
+                    analysis: &analysis,
+                });
             }
         }
     }
     let result: Vec<_> = grouped
         .into_values()
         .map(|(other, mut ranges)| {
-            let source = if incoming { other } else { selected };
-            let lines = Lines::new(source.view.text, world.encoding);
-            ranges.sort_unstable();
+            ranges.sort_by_key(|range| {
+                (
+                    range["start"]["line"].as_u64(),
+                    range["start"]["character"].as_u64(),
+                    range["end"]["line"].as_u64(),
+                    range["end"]["character"].as_u64(),
+                )
+            });
             ranges.dedup();
-            let ranges: Vec<_> = ranges
-                .into_iter()
-                .map(|(start, end)| lines.range(start, end))
-                .collect();
-            json!({(if incoming {"from"} else {"to"}): other.item(world), "fromRanges": ranges})
+            json!({(if incoming {"from"} else {"to"}): other.item(), "fromRanges": ranges})
         })
         .collect();
     Some(json!(result))

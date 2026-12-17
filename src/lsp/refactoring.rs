@@ -72,10 +72,10 @@ impl Server<'_> {
                         formatting::Selection::Line(field(params, "position")?)
                     }
                 };
-                let Some(view) = world.view(uri) else {
+                let Some(loaded) = world.load_view(uri) else {
                     return Ok(json!([]));
                 };
-                formatting::edits(view, &world.views(), world.encoding, options, selection)
+                formatting::edits(&world, loaded.as_view(), world.encoding, options, selection)
                     .ok_or(INVALID)
             }
         }

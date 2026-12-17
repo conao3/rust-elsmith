@@ -177,6 +177,7 @@ impl<'a> Server<'a> {
         environments: Vec<project::Environment>,
         emacs_version: Option<String>,
     ) {
+        self.workspace = Loader::Idle;
         self.workspace_emacs_version = emacs_version;
         self.workspace = Loader::Running(std::thread::spawn(move || {
             let workspace = Workspace::build(environments, true);

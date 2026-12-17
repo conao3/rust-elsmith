@@ -1,24 +1,113 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
-use crate::analysis::{Analysis, Role, Space, analyze};
+use crate::analysis::{Analysis, Import, Origin, Role, Space, analyze};
+use crate::formatting::{Indent, extract_indentation_specs};
+use crate::intel::{Parsed, definition_usage_and_doc_span, string_value};
+use crate::position::{self, Encoding};
 use crate::project::Environment;
-use crate::syntax::Tree;
+use crate::syntax::{Tree, coding_cookie};
 
 const MAX_FILE_BYTES: u64 = 4 << 20;
 const MAX_WATCHED_DIRS: usize = 4096;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexedPosition {
+    pub line: u32,
+    pub utf8: u32,
+    pub utf16: u32,
+    pub utf32: u32,
+}
+
+impl IndexedPosition {
+    pub fn to_lsp(self, encoding: Encoding) -> Value {
+        let character = match encoding {
+            Encoding::Utf8 => self.utf8,
+            Encoding::Utf16 => self.utf16,
+            Encoding::Utf32 => self.utf32,
+        };
+        json!({"line": self.line, "character": character})
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexedRange {
+    pub start: IndexedPosition,
+    pub end: IndexedPosition,
+}
+
+impl IndexedRange {
+    pub fn from_ranges(text: &str, ranges: &[(usize, usize)], span: (usize, usize)) -> Self {
+        Self {
+            start: index_position(text, ranges, span.0),
+            end: index_position(text, ranges, span.1),
+        }
+    }
+
+    pub fn to_lsp(self, encoding: Encoding) -> Value {
+        json!({
+            "start": self.start.to_lsp(encoding),
+            "end": self.end.to_lsp(encoding),
+        })
+    }
+}
+
+fn index_position(text: &str, ranges: &[(usize, usize)], offset: usize) -> IndexedPosition {
+    let line = ranges
+        .partition_point(|(start, _)| *start <= offset)
+        .saturating_sub(1);
+    let (start, end) = ranges[line];
+    let column = offset.clamp(start, end);
+    let prefix = &text[start..column];
+    let chars = prefix.chars().count();
+    IndexedPosition {
+        line: line as u32,
+        utf8: position::offset(Encoding::Utf8, prefix, chars) as u32,
+        utf16: position::offset(Encoding::Utf16, prefix, chars) as u32,
+        utf32: position::offset(Encoding::Utf32, prefix, chars) as u32,
+    }
+}
+
+pub(crate) fn round_trips(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok()
+        && !bytes.contains(&0)
+        && !bytes.starts_with(b"\xef\xbb\xbf")
+        && coding_cookie(bytes).is_none_or(|name| name.to_ascii_lowercase().starts_with(b"utf-8"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexedDefinition {
+    pub name: String,
+    pub space: Space,
+    pub kind: String,
+    pub range: (usize, usize),
+    pub full_range: IndexedRange,
+    pub selection: (usize, usize),
+    pub selection_range: IndexedRange,
+    pub origin: Origin,
+    pub declaration: bool,
+    pub usage: Option<String>,
+    pub doc_span: Option<(usize, usize)>,
+}
+
 pub struct FileIndex {
     pub uri: String,
     pub path: PathBuf,
-    pub text: String,
-    pub tree: Tree,
-    pub analysis: Analysis,
+    pub content_hash: [u8; 32],
+    pub definitions: Vec<IndexedDefinition>,
+    pub(crate) imports: Vec<Import>,
+    pub shorthands: Vec<(String, String)>,
+    pub(crate) indent_specs: Vec<(String, Indent)>,
+    pub round_trips: bool,
+    pub has_errors: bool,
     pub dependency: bool,
 }
 
@@ -28,26 +117,106 @@ impl FileIndex {
         if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
             return None;
         }
-        let text = String::from_utf8(fs::read(path).ok()?).ok()?;
+        let bytes = fs::read(path).ok()?;
+        let content_hash: [u8; 32] = Sha256::digest(&bytes).into();
+        let exact = round_trips(&bytes);
+        let text = String::from_utf8(bytes).ok()?;
         let uri = url::Url::from_file_path(path).ok()?.to_string();
         let tree = Tree::parse_str(&text);
         let analysis = analyze(&text, &tree);
+        let line_ranges: Vec<(usize, usize)> = position::line_ranges(&text).collect();
+        let mut definitions: Vec<IndexedDefinition> = analysis
+            .definitions
+            .iter()
+            .map(|definition| {
+                let (usage, doc_span) = definition_usage_and_doc_span(&text, &tree, definition);
+                IndexedDefinition {
+                    name: definition.name.clone(),
+                    space: definition.space,
+                    kind: definition.kind.clone(),
+                    range: definition.range,
+                    full_range: IndexedRange::from_ranges(&text, &line_ranges, definition.range),
+                    selection: definition.selection,
+                    selection_range: IndexedRange::from_ranges(
+                        &text,
+                        &line_ranges,
+                        definition.selection,
+                    ),
+                    origin: definition.origin.clone(),
+                    declaration: definition.declaration,
+                    usage,
+                    doc_span,
+                }
+            })
+            .collect();
+        definitions.shrink_to_fit();
+        let mut imports = analysis.imports;
+        imports.shrink_to_fit();
+        let mut shorthands = analysis.shorthands;
+        shorthands.shrink_to_fit();
+        let mut indent_specs = extract_indentation_specs(&text, &tree);
+        indent_specs.shrink_to_fit();
+        let has_errors = tree.errors() != 0;
         Some(Self {
             uri,
             path: path.to_owned(),
-            text,
-            tree,
-            analysis,
+            content_hash,
+            definitions,
+            imports,
+            shorthands,
+            indent_specs,
+            round_trips: exact,
+            has_errors,
             dependency,
         })
     }
 
     pub fn provides(&self) -> impl Iterator<Item = &str> {
-        self.analysis
-            .definitions
+        self.definitions
             .iter()
             .filter(|definition| definition.space == Space::Feature)
             .map(|definition| definition.name.as_str())
+    }
+
+    pub fn provided_feature(&self) -> Option<&str> {
+        self.provides().next()
+    }
+
+    pub fn load_doc(&self, span: (usize, usize)) -> Option<String> {
+        let len = span.1.checked_sub(span.0)?;
+        if len > MAX_FILE_BYTES as usize {
+            return None;
+        }
+        let mut file = fs::File::open(&self.path).ok()?;
+        file.seek(SeekFrom::Start(span.0 as u64)).ok()?;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf).ok()?;
+        let literal = String::from_utf8(buf).ok()?;
+        Some(string_value(&literal))
+    }
+
+    pub fn may_mention(&self, text: &str, name: &str) -> bool {
+        text.contains(name)
+            || self
+                .shorthands
+                .iter()
+                .any(|(short, long)| name.starts_with(long) && text.contains(short))
+    }
+
+    pub(crate) fn parse_full(&self) -> Option<Parsed> {
+        let meta = fs::metadata(&self.path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+            return None;
+        }
+        let text = String::from_utf8(fs::read(&self.path).ok()?).ok()?;
+        let tree = Tree::parse_str(&text);
+        let analysis = analyze(&text, &tree);
+        Some(Parsed {
+            uri: self.uri.clone(),
+            text,
+            tree,
+            analysis,
+        })
     }
 }
 
@@ -69,13 +238,24 @@ struct Changes {
 
 pub struct Workspace {
     pub environments: Vec<Environment>,
-    files: BTreeMap<PathBuf, FileIndex>,
+    slots: Vec<Option<FileIndex>>,
+    free_slots: Vec<u32>,
+    files: BTreeMap<PathBuf, u32>,
+    by_name: HashMap<String, Vec<u32>>,
     unindexed: HashSet<PathBuf>,
     roots: Vec<PathBuf>,
     dependency_dirs: Vec<PathBuf>,
     watched: HashMap<PathBuf, (u64, u64)>,
     watcher: Option<RecommendedWatcher>,
     changes: Arc<Mutex<Changes>>,
+}
+
+fn trim_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        // Return freed transient CST/analysis arenas from indexing back to the OS.
+        let _ = libc::malloc_trim(0);
+    }
 }
 
 fn dir_id(path: &Path) -> Option<(u64, u64)> {
@@ -118,7 +298,10 @@ impl Workspace {
         let roots = environments.iter().map(|env| env.root.clone()).collect();
         let mut workspace = Self {
             environments,
+            slots: Vec::new(),
+            free_slots: Vec::new(),
             files: BTreeMap::new(),
+            by_name: HashMap::new(),
             unindexed: HashSet::new(),
             roots,
             dependency_dirs: Vec::new(),
@@ -138,6 +321,11 @@ impl Workspace {
                 workspace.dependency(&dir);
             }
         }
+        workspace.by_name.shrink_to_fit();
+        for list in workspace.by_name.values_mut() {
+            list.shrink_to_fit();
+        }
+        trim_allocator();
         workspace
     }
 
@@ -163,9 +351,75 @@ impl Workspace {
         }
     }
 
+    fn insert_file(&mut self, path: PathBuf, file: FileIndex) {
+        let id = if let Some(&existing) = self.files.get(&path) {
+            self.remove_id_from_name_index(existing);
+            self.slots[existing as usize] = Some(file);
+            existing
+        } else if let Some(reused) = self.free_slots.pop() {
+            self.slots[reused as usize] = Some(file);
+            self.files.insert(path, reused);
+            reused
+        } else {
+            let id = u32::try_from(self.slots.len()).expect("workspace file count fits in u32");
+            self.slots.push(Some(file));
+            self.files.insert(path, id);
+            id
+        };
+        let file = self.slots[id as usize].as_ref().expect("inserted file");
+        let mut names = HashSet::new();
+        for definition in &file.definitions {
+            if names.insert(definition.name.as_str()) {
+                let list = self.by_name.entry(definition.name.clone()).or_default();
+                let pos = list.partition_point(|&other| {
+                    self.slots[other as usize]
+                        .as_ref()
+                        .is_some_and(|entry| entry.path < file.path)
+                });
+                if list.get(pos) != Some(&id) {
+                    list.insert(pos, id);
+                }
+            }
+        }
+    }
+
+    fn remove_id_from_name_index(&mut self, id: u32) {
+        let Some(old) = self.slots.get(id as usize).and_then(Option::as_ref) else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        for definition in &old.definitions {
+            if !seen.insert(definition.name.as_str()) {
+                continue;
+            }
+            if let Some(list) = self.by_name.get_mut(&definition.name) {
+                list.retain(|&entry| entry != id);
+                if list.is_empty() {
+                    self.by_name.remove(&definition.name);
+                }
+            }
+        }
+    }
+
+    fn remove_file(&mut self, path: &Path) -> Option<FileIndex> {
+        let id = self.files.remove(path)?;
+        self.remove_id_from_name_index(id);
+        let removed = self.slots[id as usize].take();
+        self.free_slots.push(id);
+        removed
+    }
+
     fn drop_subtree(&mut self, prefix: &Path) -> usize {
-        let before = self.files.len();
-        self.files.retain(|path, _| !path.starts_with(prefix));
+        let doomed: Vec<PathBuf> = self
+            .files
+            .keys()
+            .filter(|path| path.starts_with(prefix))
+            .cloned()
+            .collect();
+        let removed = doomed.len();
+        for path in doomed {
+            self.remove_file(&path);
+        }
         self.unindexed.retain(|path| !path.starts_with(prefix));
         let stale: Vec<PathBuf> = self
             .watched
@@ -179,7 +433,7 @@ impl Workspace {
                 let _ = watcher.unwatch(&dir);
             }
         }
-        before - self.files.len()
+        removed
     }
 
     fn walk(&mut self, root: &Path, env: usize) {
@@ -195,7 +449,7 @@ impl Workspace {
                 Some(kind) if kind.is_file() && is_elisp(path) => {
                     if let Some(file) = FileIndex::read(path, false) {
                         self.unindexed.remove(path);
-                        self.files.insert(path.to_owned(), file);
+                        self.insert_file(path.to_owned(), file);
                     } else {
                         self.unindexed.insert(path.to_owned());
                     }
@@ -234,7 +488,7 @@ impl Workspace {
                 && !self.files.contains_key(&path)
                 && let Some(file) = FileIndex::read(&path, true)
             {
-                self.files.insert(path, file);
+                self.insert_file(path, file);
             }
         }
     }
@@ -311,12 +565,12 @@ impl Workspace {
             }
             match FileIndex::read(&path, dependency) {
                 Some(file)
-                    if self.files.get(&path).is_some_and(|old| {
-                        old.text == file.text && old.dependency == file.dependency
+                    if self.get_path(&path).is_some_and(|old| {
+                        old.content_hash == file.content_hash && old.dependency == file.dependency
                     }) => {}
                 Some(file) => {
                     self.unindexed.remove(&path);
-                    self.files.insert(path, file);
+                    self.insert_file(path, file);
                     updated += 1;
                 }
                 None => {
@@ -325,7 +579,7 @@ impl Workspace {
                     } else {
                         self.unindexed.remove(&path);
                     }
-                    updated += usize::from(self.files.remove(&path).is_some());
+                    updated += usize::from(self.remove_file(&path).is_some());
                 }
             }
         }
@@ -336,8 +590,22 @@ impl Workspace {
         self.unindexed.iter().any(|path| path.exists())
     }
 
+    fn get_path(&self, path: &Path) -> Option<&FileIndex> {
+        let &id = self.files.get(path)?;
+        self.slots.get(id as usize)?.as_ref()
+    }
+
     pub fn files(&self) -> impl Iterator<Item = &FileIndex> {
-        self.files.values()
+        self.files
+            .values()
+            .filter_map(|&id| self.slots[id as usize].as_ref())
+    }
+
+    pub fn files_defining(&self, name: &str) -> impl Iterator<Item = &FileIndex> {
+        self.by_name.get(name).into_iter().flat_map(|ids| {
+            ids.iter()
+                .filter_map(|&id| self.slots[id as usize].as_ref())
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -354,9 +622,8 @@ impl Workspace {
 
     pub fn by_uri(&self, uri: &str) -> Option<&FileIndex> {
         let path = url::Url::parse(uri).ok()?.to_file_path().ok()?;
-        self.files
-            .get(&path)
-            .or_else(|| self.files.get(&fs::canonicalize(&path).ok()?))
+        self.get_path(&path)
+            .or_else(|| self.get_path(&fs::canonicalize(&path).ok()?))
     }
 }
 
@@ -419,7 +686,13 @@ mod tests {
                     .as_str(),
             )
             .unwrap();
-        assert_eq!(a.analysis.definitions[0].name, "a-two");
+        assert_eq!(a.definitions[0].name, "a-two");
+        assert!(
+            workspace
+                .files_defining("a-two")
+                .any(|file| file.path == root.join("lisp/a.el"))
+        );
+        assert!(workspace.files_defining("a-one").next().is_none());
         assert_eq!(workspace.len(), 3);
         fs::remove_file(root.join("lisp/c.el")).unwrap();
         workspace.mark_changed(root.join("lisp/c.el"));
@@ -570,5 +843,35 @@ mod tests {
             assert_eq!(indexed(&workspace), expected);
             assert_eq!(workspace.watched.get(&dep), dir_id(&dep).as_ref());
         }
+    }
+
+    #[test]
+    fn compact_index_preserves_multibyte_ranges_docs_and_shorthand_mentions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let file_path = root.join("demo.el");
+        let text = ";;; -*- lexical-binding: t -*-\n\
+                    (defun demo-fn (a &optional b)\n  \"Return 😀 value.\"\n  (list a b))\n\
+                    ;; Local Variables:\n;; read-symbol-shorthands: ((\"d-\" . \"demo-\"))\n;; End:\n";
+        fs::write(&file_path, text).unwrap();
+        let env = Environment {
+            root: root.clone(),
+            ..Environment::default()
+        };
+        let workspace = Workspace::build(vec![env], false);
+        let file = workspace.files_defining("demo-fn").next().unwrap();
+        assert_eq!(file.definitions.len(), 1);
+        let def = &file.definitions[0];
+        assert_eq!(def.usage.as_deref(), Some("(demo-fn A &optional B)"));
+        assert_eq!(
+            file.load_doc(def.doc_span.unwrap()).as_deref(),
+            Some("Return 😀 value.")
+        );
+        assert_eq!(
+            def.selection_range.to_lsp(Encoding::Utf16),
+            json!({"start": {"line": 1, "character": 7}, "end": {"line": 1, "character": 14}})
+        );
+        assert!(file.may_mention("(d-fn 1)", "demo-fn"));
+        assert!(!file.may_mention("(other-fn 1)", "demo-fn"));
     }
 }

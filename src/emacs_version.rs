@@ -711,9 +711,13 @@ struct Candidate<'a> {
 }
 
 /// The names that `view` uses although Emacs adds them after the version
-/// in the file's own `Package-Requires` header. `views` are the workspace
-/// files searched for local definitions.
-pub(crate) fn check(view: View<'_>, views: &[View<'_>], forms: &[Form]) -> Vec<Finding> {
+/// in the file's own `Package-Requires` header. `has_local` checks whether
+/// a symbol is defined in the file or workspace.
+pub(crate) fn check_with(
+    view: View<'_>,
+    forms: &[Form],
+    has_local: impl Fn(&str, Space) -> bool,
+) -> Vec<Finding> {
     let Some(requires) = package_requires(view.text) else {
         return Vec::new();
     };
@@ -793,15 +797,7 @@ pub(crate) fn check(view: View<'_>, views: &[View<'_>], forms: &[Form]) -> Vec<F
     candidates.retain(|candidate| {
         !*local
             .entry((candidate.name.to_string(), candidate.space))
-            .or_insert_with(|| {
-                std::iter::once(&view).chain(views).any(|view| {
-                    view.analysis.definitions.iter().any(|definition| {
-                        definition.name == candidate.name
-                            && definition.space == candidate.space
-                            && !definition.declaration
-                    })
-                })
-            })
+            .or_insert_with(|| has_local(&candidate.name, candidate.space))
     });
     if candidates.is_empty() {
         return Vec::new();
@@ -834,6 +830,17 @@ pub(crate) fn package_lint_version_message(message: &str) -> bool {
     message.starts_with("You should depend on (emacs \"")
         && message.contains(" if you need `")
         && message.ends_with("'.")
+}
+
+#[cfg(test)]
+fn check(view: View<'_>, views: &[View<'_>], forms: &[Form]) -> Vec<Finding> {
+    check_with(view, forms, |name, space| {
+        std::iter::once(&view).chain(views).any(|view| {
+            view.analysis.definitions.iter().any(|definition| {
+                definition.name == name && definition.space == space && !definition.declaration
+            })
+        })
+    })
 }
 
 #[cfg(test)]

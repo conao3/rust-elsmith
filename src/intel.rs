@@ -14,7 +14,7 @@ use crate::position::{Encoding, Position};
 use crate::semantic;
 use crate::signature::{self, Signature};
 use crate::syntax::{Kind as Syntax, Node, Tree};
-use crate::workspace::{self, Workspace};
+use crate::workspace::{self, FileIndex, IndexedDefinition, Workspace};
 
 const COMPLETION_LIMIT: usize = 500;
 const FEATURE_HEADS: &[&str] = &[
@@ -43,6 +43,25 @@ pub(crate) struct World<'a> {
     pub parsed: &'a ParsedCache,
     pub encoding: Encoding,
     pub client: &'a Value,
+}
+
+pub(crate) enum LoadedView<'a> {
+    Borrowed(View<'a>),
+    Owned(Box<Parsed>),
+}
+
+impl LoadedView<'_> {
+    pub(crate) fn as_view(&self) -> View<'_> {
+        match self {
+            LoadedView::Borrowed(view) => *view,
+            LoadedView::Owned(parsed) => View {
+                uri: &parsed.uri,
+                text: &parsed.text,
+                tree: &parsed.tree,
+                analysis: &parsed.analysis,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -258,16 +277,19 @@ fn usage_from_arglist(name: &str, arglist: &Form, text: &str) -> Option<String> 
     Some(format!("({})", parts.join(" ")))
 }
 
-fn definition_details(view: View, definition: &Definition) -> (Option<String>, Option<String>) {
-    let Some(Form::List { items, .. }) = form_at_range(view.tree, definition.range) else {
+pub(crate) fn definition_usage_and_doc_span(
+    text: &str,
+    tree: &Tree,
+    definition: &Definition,
+) -> (Option<String>, Option<(usize, usize)>) {
+    let Some(Form::List { items, .. }) = form_at_range(tree, definition.range) else {
         return (None, None);
     };
-    let text = view.text;
-    let string_at = |index: usize| {
+    let string_span_at = |index: usize| {
         items
             .get(index)
             .filter(|form| is_string(form))
-            .map(|form| string_value(atom_text(form, text)))
+            .map(Form::range)
     };
     let kind = definition.kind.as_str();
     match (definition.space, kind) {
@@ -279,7 +301,7 @@ fn definition_details(view: View, definition: &Definition) -> (Option<String>, O
             let usage = items
                 .get(2)
                 .and_then(|arglist| usage_from_arglist(&definition.name, arglist, text));
-            let doc = (items.len() > 4).then(|| string_at(3)).flatten();
+            let doc = (items.len() > 4).then(|| string_span_at(3)).flatten();
             (usage, doc)
         }
         (Space::Function, "cl-defmethod") => {
@@ -289,20 +311,30 @@ fn definition_details(view: View, definition: &Definition) -> (Option<String>, O
                 .position(|item| matches!(item, Form::List { .. }))
                 .map(|index| index + 2);
             let usage = at.and_then(|at| usage_from_arglist(&definition.name, &items[at], text));
-            let doc = at.and_then(|at| (items.len() > at + 2).then(|| string_at(at + 1)).flatten());
+            let doc = at.and_then(|at| {
+                (items.len() > at + 2)
+                    .then(|| string_span_at(at + 1))
+                    .flatten()
+            });
             (usage, doc)
         }
-        (Space::Function, "defalias" | "fset") => (None, string_at(3)),
+        (Space::Function, "defalias" | "fset") => (None, string_span_at(3)),
         (Space::Function | Space::Value, "define-minor-mode" | "define-globalized-minor-mode") => {
-            (None, string_at(2))
+            (None, string_span_at(2))
         }
-        (_, "define-derived-mode") => (None, string_at(4)),
+        (_, "define-derived-mode") => (None, string_span_at(4)),
         (
             Space::Value | Space::Face | Space::Group,
             "defvar" | "defconst" | "defcustom" | "defvar-local" | "defface" | "defgroup",
-        ) => (None, string_at(3)),
+        ) => (None, string_span_at(3)),
         _ => (None, None),
     }
+}
+
+fn definition_details(view: View, definition: &Definition) -> (Option<String>, Option<String>) {
+    let (usage, doc_span) = definition_usage_and_doc_span(view.text, view.tree, definition);
+    let doc = doc_span.map(|(start, end)| string_value(&view.text[start..end]));
+    (usage, doc)
 }
 
 fn role_text(kind: &str, space: Space) -> String {
@@ -344,12 +376,16 @@ fn line_of(text: &str, offset: usize) -> usize {
     text[..offset].matches('\n').count() + 1
 }
 
-fn kind_from_definition(definition: &Definition) -> Kind {
-    if definition.kind.contains("macro") && definition.kind != "define-compiler-macro" {
+fn kind_from_kind_name(kind: &str) -> Kind {
+    if kind.contains("macro") && kind != "define-compiler-macro" {
         Kind::Macro
     } else {
         Kind::Function
     }
+}
+
+fn kind_from_definition(definition: &Definition) -> Kind {
+    kind_from_kind_name(&definition.kind)
 }
 
 fn provided_feature(view: View<'_>) -> Option<&str> {
@@ -360,26 +396,9 @@ fn provided_feature(view: View<'_>) -> Option<&str> {
         .map(|definition| definition.name.as_str())
 }
 
-fn symbol_definition<'a, I: IntoIterator<Item = View<'a>>>(
-    here: Option<View<'a>>,
-    name: &str,
-    space: Space,
-    views: impl FnOnce() -> I,
-) -> Option<(View<'a>, &'a Definition, bool)> {
-    let find = |view: View<'a>| {
-        view.analysis.definitions.iter().find(|definition| {
-            definition.name == name && definition.space == space && !definition.declaration
-        })
-    };
-    if let Some(view) = here
-        && let Some(definition) = find(view)
-    {
-        return Some((view, definition, true));
-    }
-    views()
-        .into_iter()
-        .filter(|view| here.is_none_or(|here| here.uri != view.uri))
-        .find_map(|view| find(view).map(|definition| (view, definition, false)))
+enum FoundDefinition<'a> {
+    Open(View<'a>, &'a Definition, bool),
+    Indexed(&'a FileIndex, &'a IndexedDefinition),
 }
 
 fn markup(markdown: bool, value: String) -> Value {
@@ -402,54 +421,126 @@ impl<'a> World<'a> {
     }
 
     pub fn view(&self, uri: &str) -> Option<View<'a>> {
-        if let Some((key, document)) = self.documents.entry(uri) {
-            return Some(View {
-                uri: key,
-                text: &document.text,
-                tree: &document.tree,
-                analysis: document.analysis(),
-            });
-        }
-        self.workspace?.by_uri(uri).map(|file| View {
-            uri: &file.uri,
-            text: &file.text,
-            tree: &file.tree,
-            analysis: &file.analysis,
+        let (key, document) = self.documents.entry(uri)?;
+        Some(View {
+            uri: key,
+            text: &document.text,
+            tree: &document.tree,
+            analysis: document.analysis(),
         })
     }
 
-    pub fn views(&self) -> Vec<View<'a>> {
-        let mut out: Vec<View<'a>> = Vec::new();
+    pub(crate) fn load_view(&self, uri: &str) -> Option<LoadedView<'a>> {
+        if let Some(view) = self.view(uri) {
+            return Some(LoadedView::Borrowed(view));
+        }
+        self.workspace?
+            .by_uri(uri)?
+            .parse_full()
+            .map(|parsed| LoadedView::Owned(Box::new(parsed)))
+    }
+
+    pub(crate) fn open_paths(&self) -> HashSet<PathBuf> {
         let mut open = HashSet::new();
-        let mut documents: Vec<_> = self.documents.iter().collect();
-        documents.sort_by(|a, b| a.0.cmp(b.0));
-        for (uri, document) in documents {
+        for (uri, _) in self.documents.iter() {
             if let Some(path) = url::Url::parse(uri)
                 .ok()
                 .and_then(|url| url.to_file_path().ok())
             {
                 open.insert(fs::canonicalize(&path).unwrap_or(path));
             }
-            out.push(View {
+        }
+        open
+    }
+
+    pub(crate) fn open_views(&self) -> Vec<View<'a>> {
+        let mut documents: Vec<_> = self.documents.iter().collect();
+        documents.sort_by(|a, b| a.0.cmp(b.0));
+        documents
+            .into_iter()
+            .map(|(uri, document)| View {
                 uri,
                 text: &document.text,
                 tree: &document.tree,
                 analysis: document.analysis(),
-            });
+            })
+            .collect()
+    }
+
+    pub(crate) fn closed_files(&self) -> Vec<&'a FileIndex> {
+        let Some(workspace) = self.workspace else {
+            return Vec::new();
+        };
+        let open = self.open_paths();
+        workspace
+            .files()
+            .filter(|file| !open.contains(&file.path))
+            .collect()
+    }
+
+    pub(crate) fn closed_files_defining(
+        &self,
+        name: &str,
+        open: &HashSet<PathBuf>,
+    ) -> Vec<&'a FileIndex> {
+        let Some(workspace) = self.workspace else {
+            return Vec::new();
+        };
+        workspace
+            .files_defining(name)
+            .filter(|file| !open.contains(&file.path))
+            .collect()
+    }
+
+    fn find_definition(
+        &self,
+        here: Option<View<'a>>,
+        name: &str,
+        space: Space,
+        open_views: &[View<'a>],
+        open_paths: &HashSet<PathBuf>,
+    ) -> Option<FoundDefinition<'a>> {
+        let find_open = |view: View<'a>| {
+            view.analysis.definitions.iter().find(|definition| {
+                definition.name == name && definition.space == space && !definition.declaration
+            })
+        };
+        if let Some(view) = here
+            && let Some(definition) = find_open(view)
+        {
+            return Some(FoundDefinition::Open(view, definition, true));
         }
-        if let Some(workspace) = self.workspace {
-            for file in workspace.files() {
-                if !open.contains(&file.path) {
-                    out.push(View {
-                        uri: &file.uri,
-                        text: &file.text,
-                        tree: &file.tree,
-                        analysis: &file.analysis,
-                    });
-                }
+        for &view in open_views {
+            if here.is_some_and(|here| here.uri == view.uri) {
+                continue;
+            }
+            if let Some(definition) = find_open(view) {
+                return Some(FoundDefinition::Open(view, definition, false));
             }
         }
-        out
+        for file in self.closed_files_defining(name, open_paths) {
+            if here.is_some_and(|here| here.uri == file.uri) {
+                continue;
+            }
+            if let Some(definition) = file.definitions.iter().find(|definition| {
+                definition.name == name && definition.space == space && !definition.declaration
+            }) {
+                return Some(FoundDefinition::Indexed(file, definition));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn has_defined_symbol(
+        &self,
+        here: View<'a>,
+        name: &str,
+        space: Space,
+        open_views: &[View<'a>],
+        open_paths: &HashSet<PathBuf>,
+    ) -> bool {
+        self.find_definition(Some(here), name, space, open_views, open_paths)
+            .is_some()
     }
 
     fn lines<'t>(&self, text: &'t str) -> Lines<'t> {
@@ -479,6 +570,22 @@ impl<'a> World<'a> {
                 role: Role::Reference,
                 binder: None,
             })
+    }
+
+    fn indexed_definition_info(&self, file: &FileIndex, definition: &IndexedDefinition) -> Info {
+        let line = definition.selection_range.start.line as usize + 1;
+        let origin = format!("defined in `{}` (line {line})", file_label(&file.uri));
+        let doc = definition.doc_span.and_then(|span| file.load_doc(span));
+        Info {
+            usage: definition.usage.clone(),
+            role: role_text(&definition.kind, definition.space),
+            origin: Some(origin),
+            doc,
+            feature: file.provided_feature().map(str::to_owned),
+            source: "workspace",
+            kind: (definition.space == Space::Function)
+                .then(|| kind_from_kind_name(&definition.kind)),
+        }
     }
 
     fn definition_info(&self, view: View, definition: &Definition, here: bool) -> Info {
@@ -601,10 +708,18 @@ impl<'a> World<'a> {
         }
     }
 
-    pub fn info(&self, here: Option<View>, name: &str, space: Space) -> Option<Info> {
-        symbol_definition(here, name, space, || self.views())
-            .map(|(view, definition, local)| self.definition_info(view, definition, local))
-            .or_else(|| self.catalog_info(name, space))
+    pub fn info(&self, here: Option<View<'a>>, name: &str, space: Space) -> Option<Info> {
+        let open_views = self.open_views();
+        let open_paths = self.open_paths();
+        match self.find_definition(here, name, space, &open_views, &open_paths) {
+            Some(FoundDefinition::Open(view, definition, local)) => {
+                Some(self.definition_info(view, definition, local))
+            }
+            Some(FoundDefinition::Indexed(file, definition)) => {
+                Some(self.indexed_definition_info(file, definition))
+            }
+            None => self.catalog_info(name, space),
+        }
     }
 
     pub(crate) fn diagnostic_symbol(
@@ -612,20 +727,32 @@ impl<'a> World<'a> {
         here: View<'a>,
         name: &str,
         space: Space,
-        views: &[View<'a>],
+        open_views: &[View<'a>],
+        open_paths: &HashSet<PathBuf>,
     ) -> Option<DiagnosticSymbol<'a>> {
-        if let Some((view, definition, local)) =
-            symbol_definition(Some(here), name, space, || views.iter().copied())
-        {
-            let usage = (space == Space::Function
-                && kind_from_definition(definition) == Kind::Function)
-                .then(|| definition_details(view, definition).0)
-                .flatten()
-                .map(Cow::Owned);
-            return Some(DiagnosticSymbol {
-                feature: (!local).then(|| provided_feature(view)).flatten(),
-                usage,
-            });
+        match self.find_definition(Some(here), name, space, open_views, open_paths) {
+            Some(FoundDefinition::Open(view, definition, local)) => {
+                let usage = (space == Space::Function
+                    && kind_from_definition(definition) == Kind::Function)
+                    .then(|| definition_details(view, definition).0)
+                    .flatten()
+                    .map(Cow::Owned);
+                return Some(DiagnosticSymbol {
+                    feature: (!local).then(|| provided_feature(view)).flatten(),
+                    usage,
+                });
+            }
+            Some(FoundDefinition::Indexed(file, definition)) => {
+                let usage = (space == Space::Function
+                    && kind_from_kind_name(&definition.kind) == Kind::Function)
+                    .then(|| definition.usage.as_deref().map(Cow::Borrowed))
+                    .flatten();
+                return Some(DiagnosticSymbol {
+                    feature: file.provided_feature(),
+                    usage,
+                });
+            }
+            None => {}
         }
         let catalog = self.catalog?;
         match space {
@@ -676,9 +803,10 @@ impl<'a> World<'a> {
     }
 
     pub fn hover(&self, uri: &str, position: Position) -> Value {
-        let Some(view) = self.view(uri) else {
+        let Some(loaded) = self.load_view(uri) else {
             return Value::Null;
         };
+        let view = loaded.as_view();
         let lines = self.lines(view.text);
         let Some(offset) = lines.offset(position) else {
             return Value::Null;
@@ -799,9 +927,10 @@ impl<'a> World<'a> {
     }
 
     pub fn definition(&self, uri: &str, position: Position, declaration: bool) -> Value {
-        let Some(view) = self.view(uri) else {
+        let Some(loaded) = self.load_view(uri) else {
             return Value::Null;
         };
+        let view = loaded.as_view();
         let lines = self.lines(view.text);
         let Some(offset) = lines.offset(position) else {
             return Value::Null;
@@ -812,11 +941,27 @@ impl<'a> World<'a> {
         if target.binder.is_some() || target.role == Role::Quoted {
             return navigation::definition(uri, &lines, view.analysis, position, declaration);
         }
-        let views = self.views();
+        let open_views = self.open_views();
+        let open_paths = self.open_paths();
+        let closed = self.closed_files_defining(&target.name, &open_paths);
         let collect = |wanted: bool, here: bool| -> Vec<Value> {
             let mut out = Vec::new();
-            for other in &views {
-                if (other.uri == view.uri) != here {
+            if here {
+                for definition in &view.analysis.definitions {
+                    if definition.name == target.name
+                        && definition.space == target.space
+                        && definition.declaration == wanted
+                    {
+                        out.push(json!({
+                            "uri": view.uri,
+                            "range": lines.range(definition.selection.0, definition.selection.1),
+                        }));
+                    }
+                }
+                return out;
+            }
+            for other in &open_views {
+                if other.uri == view.uri {
                     continue;
                 }
                 let other_lines = self.lines(other.text);
@@ -828,6 +973,22 @@ impl<'a> World<'a> {
                         out.push(json!({
                             "uri": other.uri,
                             "range": other_lines.range(definition.selection.0, definition.selection.1),
+                        }));
+                    }
+                }
+            }
+            for file in &closed {
+                if file.uri == view.uri {
+                    continue;
+                }
+                for definition in &file.definitions {
+                    if definition.name == target.name
+                        && definition.space == target.space
+                        && definition.declaration == wanted
+                    {
+                        out.push(json!({
+                            "uri": file.uri,
+                            "range": definition.selection_range.to_lsp(self.encoding),
                         }));
                     }
                 }
@@ -853,9 +1014,10 @@ impl<'a> World<'a> {
     }
 
     pub fn references(&self, uri: &str, position: Position, include: bool) -> Value {
-        let Some(view) = self.view(uri) else {
+        let Some(loaded) = self.load_view(uri) else {
             return json!([]);
         };
+        let view = loaded.as_view();
         let lines = self.lines(view.text);
         let Some(offset) = lines.offset(position) else {
             return json!([]);
@@ -869,10 +1031,8 @@ impl<'a> World<'a> {
         if target.role == Role::Quoted {
             return json!([]);
         }
-        let mut views = self.views();
-        views.sort_by_key(|other| (other.uri != view.uri, other.uri.to_owned()));
         let mut out = Vec::new();
-        for other in views {
+        let mut collect_view = |other: View<'_>| {
             let other_lines = self.lines(other.text);
             for occurrence in &other.analysis.occurrences {
                 if occurrence.name == target.name
@@ -891,6 +1051,36 @@ impl<'a> World<'a> {
                     }));
                 }
             }
+        };
+        collect_view(view);
+        let mut others: Vec<(String, Option<View<'_>>, Option<&FileIndex>)> = Vec::new();
+        for other in self.open_views() {
+            if other.uri != view.uri {
+                others.push((other.uri.to_owned(), Some(other), None));
+            }
+        }
+        for file in self.closed_files() {
+            if file.uri != view.uri {
+                others.push((file.uri.clone(), None, Some(file)));
+            }
+        }
+        others.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, open, closed) in others {
+            if let Some(other) = open {
+                collect_view(other);
+            } else if let Some(file) = closed
+                && let Ok(text) = fs::read_to_string(&file.path)
+                && file.may_mention(&text, &target.name)
+            {
+                let tree = Tree::parse_str(&text);
+                let analysis = analyze(&text, &tree);
+                collect_view(View {
+                    uri: &file.uri,
+                    text: &text,
+                    tree: &tree,
+                    analysis: &analysis,
+                });
+            }
         }
         Value::Array(out)
     }
@@ -907,7 +1097,7 @@ impl<'a> World<'a> {
             wanted.peek().is_none()
         };
         let mut out = Vec::new();
-        for view in self.views() {
+        for view in self.open_views() {
             let lines = self.lines(view.text);
             let container = file_label(view.uri);
             for definition in &view.analysis.definitions {
@@ -923,6 +1113,34 @@ impl<'a> World<'a> {
                     "location": {
                         "uri": view.uri,
                         "range": lines.range(definition.selection.0, definition.selection.1),
+                    },
+                    "containerName": container,
+                }));
+                if out.len() >= COMPLETION_LIMIT {
+                    return Value::Array(out);
+                }
+            }
+        }
+        for file in self.closed_files() {
+            let container = file_label(&file.uri);
+            for definition in &file.definitions {
+                if definition.declaration
+                    || definition.name.is_empty()
+                    || !matches(&definition.name)
+                {
+                    continue;
+                }
+                out.push(json!({
+                    "name": definition.name,
+                    "kind": navigation::symbol_kind_of(
+                        &definition.name,
+                        definition.space,
+                        &definition.kind,
+                        &definition.origin,
+                    ),
+                    "location": {
+                        "uri": file.uri,
+                        "range": definition.selection_range.to_lsp(self.encoding),
                     },
                     "containerName": container,
                 }));
@@ -1016,9 +1234,10 @@ impl<'a> World<'a> {
     }
 
     pub fn signature_help(&self, uri: &str, position: Position) -> Value {
-        let Some(view) = self.view(uri) else {
+        let Some(loaded) = self.load_view(uri) else {
             return Value::Null;
         };
+        let view = loaded.as_view();
         let lines = self.lines(view.text);
         let Some(offset) = lines.offset(position) else {
             return Value::Null;
@@ -1129,9 +1348,10 @@ impl<'a> World<'a> {
     }
 
     pub fn inlay_hints(&self, uri: &str, range: (usize, usize)) -> Value {
-        let Some(view) = self.view(uri) else {
+        let Some(loaded) = self.load_view(uri) else {
             return json!([]);
         };
+        let view = loaded.as_view();
         let lines = self.lines(view.text);
         let all = forms(view.tree);
         let mut calls = Vec::new();
@@ -1240,9 +1460,10 @@ impl<'a> World<'a> {
         let (Some(uri), Some(function)) = (uri, function) else {
             return hint;
         };
-        let Some(view) = self.view(&uri) else {
+        let Some(loaded) = self.load_view(&uri) else {
             return hint;
         };
+        let view = loaded.as_view();
         if let Some((signature, info)) = self.signature_of(view, &function) {
             let first = info
                 .doc
@@ -1262,7 +1483,7 @@ impl<'a> World<'a> {
 
     fn workspace_kinds(&self) -> HashMap<String, Kind> {
         let mut out = HashMap::new();
-        for view in self.views() {
+        for view in self.open_views() {
             for definition in &view.analysis.definitions {
                 if definition.space == Space::Function && !definition.declaration {
                     out.entry(definition.name.clone())
@@ -1270,11 +1491,20 @@ impl<'a> World<'a> {
                 }
             }
         }
+        for file in self.closed_files() {
+            for definition in &file.definitions {
+                if definition.space == Space::Function && !definition.declaration {
+                    out.entry(definition.name.clone())
+                        .or_insert_with(|| kind_from_kind_name(&definition.kind));
+                }
+            }
+        }
         out
     }
 
     pub fn semantic_tokens(&self, uri: &str, range: Option<(usize, usize)>) -> Option<Vec<u32>> {
-        let view = self.view(uri)?;
+        let loaded = self.load_view(uri)?;
+        let view = loaded.as_view();
         let lines = self.lines(view.text);
         let env = SemanticEnv {
             catalog: self.catalog,
@@ -1336,9 +1566,10 @@ impl<'a> World<'a> {
     }
 
     pub fn completion(&self, uri: &str, position: Position) -> Value {
-        let Some(view) = self.view(uri) else {
+        let Some(loaded) = self.load_view(uri) else {
             return json!({"isIncomplete": false, "items": []});
         };
+        let view = loaded.as_view();
         let lines = self.lines(view.text);
         let Some(offset) = lines.offset(position) else {
             return json!({"isIncomplete": false, "items": []});
@@ -1392,8 +1623,7 @@ impl<'a> World<'a> {
                 _ => {}
             }
         }
-        let views = self.views();
-        for other in &views {
+        for other in self.open_views() {
             let source_rank = if other.uri == view.uri { 1 } else { 2 };
             let source = if other.uri == view.uri {
                 "document"
@@ -1418,6 +1648,34 @@ impl<'a> World<'a> {
             if context == "keyword" && other.uri == view.uri {
                 for &(start, end) in &other.analysis.constants {
                     add(&other.text[start..end], 14, 1, "keyword", "document");
+                }
+            }
+        }
+        if context == "keyword" && self.documents.get(view.uri).is_none() {
+            for &(start, end) in &view.analysis.constants {
+                add(&view.text[start..end], 14, 1, "keyword", "document");
+            }
+        }
+        for file in self.closed_files() {
+            let source_rank = if file.uri == view.uri { 1 } else { 2 };
+            let source = if file.uri == view.uri {
+                "document"
+            } else {
+                "workspace"
+            };
+            for definition in &file.definitions {
+                match definition.space {
+                    Space::Function if wants_functions => {
+                        add(&definition.name, 3, source_rank, "function", source)
+                    }
+                    Space::Value if wants_variables => {
+                        let kind = if definition.kind == "defconst" { 21 } else { 6 };
+                        add(&definition.name, kind, source_rank, "variable", source)
+                    }
+                    Space::Feature if context == "feature" => {
+                        add(&definition.name, 9, source_rank, "feature", source)
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1495,7 +1753,8 @@ impl<'a> World<'a> {
         name: &str,
         space: Space,
         feature: &str,
-        views: &[View<'_>],
+        open_views: &[View<'_>],
+        open_paths: &HashSet<PathBuf>,
     ) -> bool {
         if feature.is_empty()
             || !feature
@@ -1504,22 +1763,47 @@ impl<'a> World<'a> {
         {
             return false;
         }
-        let mut definitions = views.iter().filter(|view| {
-            view.analysis.definitions.iter().any(|definition| {
+        enum Provider<'a> {
+            Open(View<'a>),
+            Indexed(&'a FileIndex),
+        }
+        let mut providers = Vec::new();
+        for &view in open_views {
+            if view.analysis.definitions.iter().any(|definition| {
                 definition.name == name && definition.space == space && !definition.declaration
-            })
-        });
-        let Some(provider) = definitions.next() else {
+            }) {
+                providers.push(Provider::Open(view));
+            }
+        }
+        for file in self.closed_files_defining(name, open_paths) {
+            if file.definitions.iter().any(|definition| {
+                definition.name == name && definition.space == space && !definition.declaration
+            }) {
+                providers.push(Provider::Indexed(file));
+            }
+        }
+        if providers.len() != 1 {
             return false;
+        }
+        let (provider_uri, matching_feature) = match providers.pop().expect("one provider") {
+            Provider::Open(view) => {
+                let mut features = view.analysis.definitions.iter().filter(|definition| {
+                    definition.space == Space::Feature && !definition.declaration
+                });
+                let ok = features.next().is_some_and(|found| found.name == feature)
+                    && features.next().is_none();
+                (view.uri, ok)
+            }
+            Provider::Indexed(file) => {
+                let mut features = file.definitions.iter().filter(|definition| {
+                    definition.space == Space::Feature && !definition.declaration
+                });
+                let ok = features.next().is_some_and(|found| found.name == feature)
+                    && features.next().is_none();
+                (file.uri.as_str(), ok)
+            }
         };
-        let mut features = provider
-            .analysis
-            .definitions
-            .iter()
-            .filter(|definition| definition.space == Space::Feature && !definition.declaration);
-        if definitions.next().is_some()
-            || features.next().is_none_or(|found| found.name != feature)
-            || features.next().is_some()
+        if !matching_feature
             || self
                 .catalog
                 .is_some_and(|catalog| catalog.library(feature).is_some())
@@ -1534,7 +1818,7 @@ impl<'a> World<'a> {
                 .canonicalize()
                 .ok()
         };
-        let Some(provider_path) = to_path(provider.uri) else {
+        let Some(provider_path) = to_path(provider_uri) else {
             return false;
         };
         let Some(target_path) = to_path(target.uri).or_else(|| {
@@ -1593,9 +1877,10 @@ impl<'a> World<'a> {
             return item;
         };
         let source = text("source").unwrap_or_default();
-        let Some(view) = self.view(&uri) else {
+        let Some(loaded) = self.load_view(&uri) else {
             return item;
         };
+        let view = loaded.as_view();
         let space = match space.as_str() {
             "function" => Space::Function,
             "feature" => Space::Feature,

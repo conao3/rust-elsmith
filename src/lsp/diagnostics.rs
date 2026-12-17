@@ -360,9 +360,9 @@ impl Server<'_> {
         }
 
         let world = self.world().expect("initialized session");
-        let items = world
-            .view(uri)
-            .map_or_else(Vec::new, |view| diagnostics::collect(&world, view).0);
+        let items = world.load_view(uri).map_or_else(Vec::new, |loaded| {
+            diagnostics::collect(&world, loaded.as_view()).0
+        });
         json!({"kind": "full", "items": items.into_iter().map(|item| item.value).collect::<Vec<_>>()})
     }
 
@@ -533,15 +533,16 @@ impl Server<'_> {
         if !self.trust.permits(&env.root, &targets) {
             return None;
         }
-        let views = world.views();
-        let mut pending = vec![view.analysis];
+        let open_views = world.open_views();
+        let closed_files = world.closed_files();
+        let mut pending: Vec<&[crate::analysis::Import]> = vec![&view.analysis.imports];
         let mut visited = HashSet::from([file.clone()]);
-        while let Some(analysis) = pending.pop() {
-            for import in &analysis.imports {
+        while let Some(imports) = pending.pop() {
+            for import in imports {
                 let mut candidates = dependency_paths(&load_paths, &import.file);
                 if let Some(feature) = &import.feature {
                     candidates.extend(
-                        views
+                        open_views
                             .iter()
                             .filter(|view| {
                                 view.analysis.definitions.iter().any(|definition| {
@@ -550,6 +551,17 @@ impl Server<'_> {
                                 })
                             })
                             .filter_map(|view| file_path(view.uri)),
+                    );
+                    candidates.extend(
+                        closed_files
+                            .iter()
+                            .filter(|file| {
+                                file.definitions.iter().any(|definition| {
+                                    definition.space == Space::Feature
+                                        && &definition.name == feature
+                                })
+                            })
+                            .map(|file| file.path.clone()),
                     );
                 }
                 for path in candidates {
@@ -560,7 +572,7 @@ impl Server<'_> {
                     if !visited.insert(canonical.clone()) {
                         continue;
                     }
-                    if let Some(dependency) = views.iter().find(|view| {
+                    if let Some(dependency) = open_views.iter().find(|view| {
                         file_path(view.uri)
                             .and_then(|file| file.canonicalize().ok())
                             .as_ref()
@@ -571,7 +583,11 @@ impl Server<'_> {
                         {
                             return None;
                         }
-                        pending.push(dependency.analysis);
+                        pending.push(&dependency.analysis.imports);
+                    } else if let Some(dependency) =
+                        closed_files.iter().find(|file| file.path == canonical)
+                    {
+                        pending.push(&dependency.imports);
                     }
                 }
             }

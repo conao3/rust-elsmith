@@ -6,13 +6,13 @@ use serde_json::{Value, json};
 use unicode_width::UnicodeWidthChar;
 
 use crate::analysis::{Form, forms};
-use crate::intel::View;
+use crate::intel::{View, World};
 use crate::navigation::Lines;
 use crate::position::{Encoding, Position, Range, line_ranges};
-use crate::syntax::{Kind, Node};
+use crate::syntax::{Kind, Node, Tree};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Indent {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Indent {
     Arguments(usize),
     Defun,
     Dynamic,
@@ -45,25 +45,30 @@ fn atom<'a>(form: &Form, text: &'a str) -> Option<&'a str> {
     }
 }
 
-fn indentation_specs(view: View, specs: &mut HashMap<String, Indent>) {
-    for form in forms(view.tree) {
+pub(crate) fn extract_indentation_specs(text: &str, tree: &Tree) -> Vec<(String, Indent)> {
+    let mut specs = HashMap::new();
+    indentation_specs_from(text, tree, &mut specs);
+    specs.into_iter().collect()
+}
+
+fn indentation_specs_from(text: &str, tree: &Tree, specs: &mut HashMap<String, Indent>) {
+    for form in forms(tree) {
         let Some(items) = form.items() else { continue };
-        let Some(head) = items.first().and_then(|head| atom(head, view.text)) else {
+        let Some(head) = items.first().and_then(|head| atom(head, text)) else {
             continue;
         };
         match (head, items) {
             ("put" | "function-put", [_, name, property, value]) => {
-                let Some(name) = name.quoted().and_then(|name| atom(name, view.text)) else {
+                let Some(name) = name.quoted().and_then(|name| atom(name, text)) else {
                     continue;
                 };
-                let Some("lisp-indent-function" | "lisp-indent-hook") = property
-                    .quoted()
-                    .and_then(|property| atom(property, view.text))
+                let Some("lisp-indent-function" | "lisp-indent-hook") =
+                    property.quoted().and_then(|property| atom(property, text))
                 else {
                     continue;
                 };
-                let spec = atom(value.quoted().unwrap_or(value), view.text)
-                    .map_or(Indent::Dynamic, parse_spec);
+                let spec =
+                    atom(value.quoted().unwrap_or(value), text).map_or(Indent::Dynamic, parse_spec);
                 specs.insert(name.to_owned(), spec);
             }
             (
@@ -71,19 +76,18 @@ fn indentation_specs(view: View, specs: &mut HashMap<String, Indent>) {
                 | "define-inline",
                 [_, name, _, body @ ..],
             ) => {
-                let Some(name) = atom(name, view.text) else {
+                let Some(name) = atom(name, text) else {
                     continue;
                 };
                 for declaration in body.iter().filter_map(Form::items) {
-                    if declaration.first().and_then(|head| atom(head, view.text)) != Some("declare")
-                    {
+                    if declaration.first().and_then(|head| atom(head, text)) != Some("declare") {
                         continue;
                     }
                     for option in declaration[1..].iter().filter_map(Form::items) {
                         if let [key, spec] = option
-                            && atom(key, view.text) == Some("indent")
+                            && atom(key, text) == Some("indent")
                         {
-                            let spec = atom(spec, view.text).map_or(Indent::Dynamic, parse_spec);
+                            let spec = atom(spec, text).map_or(Indent::Dynamic, parse_spec);
                             specs.insert(name.to_owned(), spec);
                         }
                     }
@@ -143,14 +147,21 @@ fn children(node: &Node, start: usize) -> impl Iterator<Item = (&Node, usize)> {
 }
 
 impl Layout {
-    fn new(view: View, others: &[View]) -> Self {
+    fn new(world: &World, view: View) -> Self {
         let mut specs = HashMap::new();
-        for &other in others {
+        for other in world.open_views() {
             if other.uri != view.uri {
-                indentation_specs(other, &mut specs);
+                indentation_specs_from(other.text, other.tree, &mut specs);
             }
         }
-        indentation_specs(view, &mut specs);
+        for file in world.closed_files() {
+            if file.uri != view.uri {
+                for (name, spec) in &file.indent_specs {
+                    specs.insert(name.clone(), *spec);
+                }
+            }
+        }
+        indentation_specs_from(view.text, view.tree, &mut specs);
         let mut layout = Self {
             frames: Vec::new(),
             protected: Vec::new(),
@@ -327,8 +338,8 @@ impl Columns<'_> {
 }
 
 pub(crate) fn edits(
+    world: &World,
     view: View,
-    others: &[View],
     encoding: Encoding,
     options: Options,
     selection: Selection,
@@ -361,7 +372,7 @@ pub(crate) fn edits(
             (line, line + 1)
         }
     };
-    let layout = Layout::new(view, others);
+    let layout = Layout::new(world, view);
     let ranges: Vec<_> = line_ranges(view.text).collect();
     let mut columns = Columns {
         text: view.text,

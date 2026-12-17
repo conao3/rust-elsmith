@@ -205,12 +205,17 @@ impl Item {
     }
 }
 
-pub fn symbol_kind(definition: &Definition) -> u32 {
-    let generated = matches!(definition.origin, crate::analysis::Origin::Generated(_));
-    match (definition.kind.as_str(), definition.space) {
+pub fn symbol_kind_of(
+    name: &str,
+    space: Space,
+    kind: &str,
+    origin: &crate::analysis::Origin,
+) -> u32 {
+    let generated = matches!(origin, crate::analysis::Origin::Generated(_));
+    match (kind, space) {
         ("cl-defstruct", Space::Type) => 23,
         ("defclass", Space::Type) => 5,
-        ("cl-defstruct" | "defclass", Space::Function) if definition.name.starts_with("make-") => 9,
+        ("cl-defstruct" | "defclass", Space::Function) if name.starts_with("make-") => 9,
         ("cl-defstruct" | "defclass", Space::Function) => 8,
         ("cl-defmethod", _) => 6,
         ("defconst", _) => 14,
@@ -220,6 +225,15 @@ pub fn symbol_kind(definition: &Definition) -> u32 {
         (_, Space::Group) => 3,
         _ => 12,
     }
+}
+
+pub fn symbol_kind(definition: &Definition) -> u32 {
+    symbol_kind_of(
+        &definition.name,
+        definition.space,
+        &definition.kind,
+        &definition.origin,
+    )
 }
 
 struct Section<'a> {

@@ -12,21 +12,15 @@ use crate::catalog::Kind;
 use crate::intel::{View, World};
 use crate::navigation::Lines;
 use crate::position::Position;
-use crate::syntax::{Kind as Syntax, Node, Tree, coding_cookie};
+use crate::syntax::{Kind as Syntax, Node, Tree};
+use crate::workspace::round_trips;
 
 type Span = (usize, usize);
-type Edits<'a> = Vec<(View<'a>, Vec<Span>)>;
+type Edits = Vec<(String, Vec<Value>)>;
 
 fn path_of(uri: &str) -> Option<PathBuf> {
     let path = url::Url::parse(uri).ok()?.to_file_path().ok()?;
     Some(fs::canonicalize(&path).unwrap_or(path))
-}
-
-fn round_trips(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes).is_ok()
-        && !bytes.contains(&0)
-        && !bytes.starts_with(b"\xef\xbb\xbf")
-        && coding_cookie(bytes).is_none_or(|name| name.to_ascii_lowercase().starts_with(b"utf-8"))
 }
 
 fn editable(world: &World, view: View) -> bool {
@@ -141,7 +135,8 @@ fn known_function_without_catalog(name: &str) -> bool {
 
 fn opaque_mentions(
     world: &World,
-    views: &[View],
+    open_views: &[View],
+    open_paths: &HashSet<PathBuf>,
     view: View,
     region: Span,
     names: &[&str],
@@ -158,15 +153,31 @@ fn opaque_mentions(
         }
         let head = &occ.name;
         let mut ordinary = false;
-        let definitions = views
-            .iter()
-            .flat_map(|other| &other.analysis.definitions)
-            .filter(|def| def.space == Space::Function && !def.declaration && def.name == *head);
-        for definition in definitions {
-            if macro_definition(&definition.kind) {
-                return true;
+        for other in open_views {
+            for definition in &other.analysis.definitions {
+                if definition.space == Space::Function
+                    && !definition.declaration
+                    && definition.name == *head
+                {
+                    if macro_definition(&definition.kind) {
+                        return true;
+                    }
+                    ordinary = true;
+                }
             }
-            ordinary = true;
+        }
+        for file in world.closed_files_defining(head, open_paths) {
+            for definition in &file.definitions {
+                if definition.space == Space::Function
+                    && !definition.declaration
+                    && definition.name == *head
+                {
+                    if macro_definition(&definition.kind) {
+                        return true;
+                    }
+                    ordinary = true;
+                }
+            }
         }
         match world.catalog.and_then(|catalog| catalog.kind(head)) {
             Some(Kind::Macro | Kind::SpecialForm) => true,
@@ -178,17 +189,25 @@ fn opaque_mentions(
     })
 }
 
-fn special(world: &World, views: &[View], name: &str) -> bool {
+fn special(world: &World, open_views: &[View], open_paths: &HashSet<PathBuf>, name: &str) -> bool {
     world
         .catalog
         .and_then(|catalog| catalog.variable(name))
         .is_some_and(|var| var.special)
-        || views.iter().any(|view| {
+        || open_views.iter().any(|view| {
             view.analysis
                 .definitions
                 .iter()
                 .any(|def| def.space == Space::Value && def.name == name)
         })
+        || world
+            .closed_files_defining(name, open_paths)
+            .iter()
+            .any(|file| {
+                file.definitions
+                    .iter()
+                    .any(|def| def.space == Space::Value && def.name == name)
+            })
 }
 
 fn selected_spans<'a>(occurrences: impl Iterator<Item = &'a Occurrence>) -> Option<Vec<Span>> {
@@ -200,30 +219,30 @@ fn selected_spans<'a>(occurrences: impl Iterator<Item = &'a Occurrence>) -> Opti
     Some(spans)
 }
 
-fn output(world: &World, edits: Edits, name: &str) -> Value {
+fn span_edits(world: &World, text: &str, spans: &[Span], name: &str) -> Vec<Value> {
+    let lines = Lines::new(text, world.encoding);
+    spans
+        .iter()
+        .map(|&(start, end)| json!({"range": lines.range(start, end), "newText": name}))
+        .collect()
+}
+
+fn output(world: &World, edits: Edits) -> Value {
     let versioned = world
         .client
         .pointer("/workspace/workspaceEdit/documentChanges")
         .and_then(Value::as_bool)
         == Some(true);
-    let per_document = edits.into_iter().map(|(view, spans)| {
-        let lines = Lines::new(view.text, world.encoding);
-        let edits = spans
-            .into_iter()
-            .map(|(start, end)| json!({"range": lines.range(start, end), "newText": name}))
-            .collect::<Vec<_>>();
-        (view.uri, edits)
-    });
     if versioned {
-        json!({"documentChanges": per_document.map(|(uri, edits)| json!({
+        json!({"documentChanges": edits.into_iter().map(|(uri, edits)| json!({
             "textDocument": {
                 "uri": uri,
-                "version": world.documents.get(uri).map(|document| document.version)
+                "version": world.documents.get(&uri).map(|document| document.version)
             },
             "edits": edits,
         })).collect::<Vec<_>>()})
     } else {
-        json!({"changes": per_document.collect::<BTreeMap<_, _>>()})
+        json!({"changes": edits.into_iter().collect::<BTreeMap<_, _>>()})
     }
 }
 
@@ -234,12 +253,13 @@ fn global_reference(occ: &Occurrence, name: &str) -> bool {
         && occ.role != Role::Quoted
 }
 
-fn global_edits<'a>(
-    world: &World<'a>,
-    views: &[View<'a>],
+fn global_edits(
+    world: &World,
+    open_views: &[View],
+    open_paths: &HashSet<PathBuf>,
     target: &Occurrence,
     new_name: Option<&str>,
-) -> Option<Edits<'a>> {
+) -> Option<Edits> {
     if target.space != Space::Function
         || known_function_without_catalog(&target.name)
         || world
@@ -252,31 +272,43 @@ fn global_edits<'a>(
     if workspace.has_unindexed_sources()
         || workspace
             .files()
-            .any(|file| !file.dependency && !round_trips(file.text.as_bytes()))
+            .any(|file| !file.dependency && !file.round_trips)
     {
         return None;
     }
-    let mut definitions = views
-        .iter()
-        .flat_map(|view| view.analysis.definitions.iter())
-        .filter(|def| def.space == Space::Function && def.name == target.name && !def.declaration);
-    let definition = definitions.next()?;
-    if definitions.next().is_some()
-        || definition.origin != Origin::Direct
-        || !matches!(
-            definition.kind.as_str(),
-            "defun" | "cl-defun" | "defsubst" | "cl-defsubst"
-        )
+    let mut definitions: Vec<(&Origin, &str)> = Vec::new();
+    for view in open_views {
+        for def in &view.analysis.definitions {
+            if def.space == Space::Function && def.name == target.name && !def.declaration {
+                definitions.push((&def.origin, def.kind.as_str()));
+            }
+        }
+    }
+    for file in world.closed_files_defining(&target.name, open_paths) {
+        for def in &file.definitions {
+            if def.space == Space::Function && def.name == target.name && !def.declaration {
+                definitions.push((&def.origin, def.kind.as_str()));
+            }
+        }
+    }
+    if definitions.len() != 1 {
+        return None;
+    }
+    let (origin, kind) = definitions[0];
+    if *origin != Origin::Direct
+        || !matches!(kind, "defun" | "cl-defun" | "defsubst" | "cl-defsubst")
     {
         return None;
     }
+    let closed_files = world.closed_files();
     if let Some(name) = new_name
         && name != target.name
-        && (known_function_without_catalog(name)
+    {
+        if known_function_without_catalog(name)
             || world
                 .catalog
                 .is_some_and(|catalog| catalog.function(name).is_some())
-            || views.iter().any(|view| {
+            || open_views.iter().any(|view| {
                 view.analysis
                     .occurrences
                     .iter()
@@ -286,14 +318,47 @@ fn global_edits<'a>(
                         .definitions
                         .iter()
                         .any(|def| def.space == Space::Function && def.name == name)
-            }))
-    {
-        return None;
+            })
+            || world
+                .closed_files_defining(name, open_paths)
+                .iter()
+                .any(|file| {
+                    file.definitions
+                        .iter()
+                        .any(|def| def.space == Space::Function && def.name == name)
+                })
+        {
+            return None;
+        }
+        for file in &closed_files {
+            let Ok(text) = fs::read_to_string(&file.path) else {
+                continue;
+            };
+            if !file.may_mention(&text, name) {
+                continue;
+            }
+            let tree = Tree::parse_str(&text);
+            let analysis = analyze(&text, &tree);
+            if analysis
+                .occurrences
+                .iter()
+                .any(|occ| global_reference(occ, name))
+            {
+                return None;
+            }
+        }
     }
     let mut edits = Vec::new();
     let mut paths = HashSet::new();
-    for &view in views {
-        if opaque_mentions(world, views, view, (0, view.text.len()), &[&target.name]) {
+    let mut visit_view = |view: View<'_>| -> Option<()> {
+        if opaque_mentions(
+            world,
+            open_views,
+            open_paths,
+            view,
+            (0, view.text.len()),
+            &[&target.name],
+        ) {
             return None;
         }
         let spans = selected_spans(
@@ -303,7 +368,7 @@ fn global_edits<'a>(
                 .filter(|occ| global_reference(occ, &target.name)),
         )?;
         if spans.is_empty() {
-            continue;
+            return Some(());
         }
         let path = path_of(view.uri)?;
         if !workspace
@@ -326,8 +391,33 @@ fn global_edits<'a>(
             if !checked_replacement(view, &spans, name, |occ| global_reference(occ, name)) {
                 return None;
             }
+            edits.push((
+                view.uri.to_owned(),
+                span_edits(world, view.text, &spans, name),
+            ));
+        } else {
+            edits.push((view.uri.to_owned(), Vec::new()));
         }
-        edits.push((view, spans));
+        Some(())
+    };
+    for &view in open_views {
+        visit_view(view)?;
+    }
+    for file in &closed_files {
+        let Ok(text) = fs::read_to_string(&file.path) else {
+            continue;
+        };
+        if !file.may_mention(&text, &target.name) {
+            continue;
+        }
+        let tree = Tree::parse_str(&text);
+        let analysis = analyze(&text, &tree);
+        visit_view(View {
+            uri: &file.uri,
+            text: &text,
+            tree: &tree,
+            analysis: &analysis,
+        })?;
     }
     (!edits.is_empty()).then_some(edits)
 }
@@ -360,7 +450,8 @@ pub(crate) fn request(
     position: Position,
     new_name: Option<&str>,
 ) -> Option<Value> {
-    let view = world.view(uri)?;
+    let loaded = world.load_view(uri)?;
+    let view = loaded.as_view();
     let lines = Lines::new(view.text, world.encoding);
     let offset = lines.offset(position)?;
     let target = view.analysis.occurrence_at(offset)?;
@@ -371,7 +462,8 @@ pub(crate) fn request(
     {
         return None;
     }
-    let views = world.views();
+    let open_views = world.open_views();
+    let open_paths = world.open_paths();
     let edits = if let Some(id) = target.binder {
         let binder = &view.analysis.binders[id];
         let region = enclosing_form(view.tree, binder.start)?;
@@ -379,30 +471,43 @@ pub(crate) fn request(
         if view.tree.errors() > 0
             || view.analysis.keyword_binders.contains(&id)
             || (binder.space == Space::Value
-                && (special(world, &views, &target.name) || special(world, &views, name)))
-            || opaque_mentions(world, &views, view, region, &[&target.name, name])
+                && (special(world, &open_views, &open_paths, &target.name)
+                    || special(world, &open_views, &open_paths, name)))
+            || opaque_mentions(
+                world,
+                &open_views,
+                &open_paths,
+                view,
+                region,
+                &[&target.name, name],
+            )
             || symbol_name(name, &view.analysis.shorthands)?.0 != name
             || !can_rename_local_at(view.text, view.tree, view.analysis, target, name)
         {
             return None;
         }
         let spans = selected_spans(view.analysis.related(target))?;
-        if new_name.is_some()
-            && !checked_replacement(view, &spans, name, |occ| {
+        if let Some(name) = new_name {
+            if !checked_replacement(view, &spans, name, |occ| {
                 occ.binder == Some(id) && occ.space == target.space && occ.name == name
-            })
-        {
-            return None;
+            }) {
+                return None;
+            }
+            vec![(
+                view.uri.to_owned(),
+                span_edits(world, view.text, &spans, name),
+            )]
+        } else {
+            vec![(view.uri.to_owned(), Vec::new())]
         }
-        vec![(view, spans)]
     } else {
-        global_edits(world, &views, target, new_name)?
+        global_edits(world, &open_views, &open_paths, target, new_name)?
     };
-    let Some(name) = new_name else {
+    if new_name.is_none() {
         return Some(json!({
             "range": lines.range(target.start, target.end),
             "placeholder": target.surface,
         }));
-    };
-    Some(output(world, edits, name))
+    }
+    Some(output(world, edits))
 }
