@@ -26,9 +26,9 @@
 
 # elsmith
 
-Elsmith parses Emacs Lisp into a lossless syntax tree, resolves Lisp-2 bindings and indexes the workspace. It serves LSP over stdio and reuses unchanged forms after buffer edits.
+elsmith parses Emacs Lisp into a lossless syntax tree, resolves Lisp-2 bindings and indexes the workspace. It serves LSP over stdio and reuses unchanged forms after buffer edits.
 
-| Feature | What Elsmith supplies |
+| Feature | What elsmith supplies |
 | --- | --- |
 | Navigation | Definitions, declarations and references across open buffers, indexed files and the Emacs catalog. Open buffers take priority over disk. Document symbols, highlights, folding ranges and selection ranges work within a file. Top-level outline headings and comment folds use actual Lisp comments, not comment-like lines inside strings. |
 | Completion and help | Context-aware completion, hover with argument lists and docstrings, and signature help for `&optional`, `&rest` and `&key`. Completion resolve can add a missing `require` when the client declares support for `additionalTextEdits`. |
@@ -45,9 +45,9 @@ The name `elsmith` combines `el` (Emacs Lisp), `ls` (language server) and `smith
 
 The server finds Emacs in this order: `--emacs`, `emacs_path` in `$XDG_CONFIG_HOME/elsmith/config.toml`, then the absolute directories of `PATH`. `--emacs` and `emacs_path` must be absolute. The search skips relative `PATH` entries and any `PATH` entry whose directory or resolved binary lies inside a workspace root. Project files never choose the Emacs binary.
 
-On the first start for an Emacs binary, a background job runs `emacs -Q --batch` in an empty temporary directory. It clears the environment and sets only `HOME`, to that directory. The job records the function, macro, special form, variable and feature tables of that Emacs before it loads anything. Only then does it load `help-fns` to name the C files of primitives and C variables. It evaluates no project code. Elsmith stores the result in `$XDG_CACHE_HOME/elsmith/catalog/KEY.json`. `KEY` is a hash of the catalog schema and the real path, modification time and size of the binary. The file also records the Emacs version and the `load-path` order. Elsmith rebuilds the catalog when any of those `load-path` directories changes. Standard library sources from `.el.gz` files are written once, read-only, to `$XDG_CACHE_HOME/elsmith/stdlib/KEY/RELATIVE-PATH.el`.
+On the first start for an Emacs binary, a background job runs `emacs -Q --batch` in an empty temporary directory. It clears the environment and sets only `HOME`, to that directory. The job records the function, macro, special form, variable and feature tables of that Emacs before it loads anything. Only then does it load `help-fns` to name the C files of primitives and C variables. It evaluates no project code. elsmith stores the result in `$XDG_CACHE_HOME/elsmith/catalog/KEY.json`. `KEY` is a hash of the catalog schema and the real path, modification time and size of the binary. The file also records the Emacs version and the `load-path` order. elsmith rebuilds the catalog when any of those `load-path` directories changes. Standard library sources from `.el.gz` files are written once, read-only, to `$XDG_CACHE_HOME/elsmith/stdlib/KEY/RELATIVE-PATH.el`.
 
-When a file imports or references a non-preloaded built-in library (such as `eglot` via `require`, `with-eval-after-load`, `use-package`, `leaf` or `declare-function`), Elsmith lazily indexes its `.el`, `.el.gz` or `.elc` file, same-prefix submodules and the libraries it loads with a literal `load` (such as `cl-loaddefs` from `cl-lib`) from the Emacs `load-path`, caching compact symbol summaries in memory. Non-autoloaded functions, macros and variables from those libraries are then available for diagnostics, arity checks, hover, completion and go-to-definition. For diagnostics, a function named by an `autoload` form in those libraries also counts as defined. A library that the file does not import stays unknown, as in `emacs -Q`: `cl-remove-if` is reported until the file has `(require 'cl-lib)`, and `dired-mode-map` until it has `(require 'dired)`.
+When a file imports or references a non-preloaded built-in library (such as `eglot` via `require`, `with-eval-after-load`, `use-package`, `leaf` or `declare-function`), elsmith lazily indexes its `.el`, `.el.gz` or `.elc` file, same-prefix submodules and the libraries it loads with a literal `load` (such as `cl-loaddefs` from `cl-lib`) from the Emacs `load-path`, caching compact symbol summaries in memory. Non-autoloaded functions, macros and variables from those libraries are then available for diagnostics, arity checks, hover, completion and go-to-definition. For diagnostics, a function named by an `autoload` form in those libraries also counts as defined. A library that the file does not import stays unknown, as in `emacs -Q`: `cl-remove-if` is reported until the file has `(require 'cl-lib)`, and `dired-mode-map` until it has `(require 'dired)`.
 
 ```bash
 elsmith catalog build-catalog [--emacs PATH] [--force]
@@ -58,7 +58,7 @@ On x86_64 Linux with Emacs 31.1 and a release build, the median of 7 runs from p
 
 ## Project environment
 
-Elsmith reads the project configuration as data and never evaluates it. The load path comes from these sources, in priority order:
+elsmith reads the project configuration as data and never evaluates it. The load path comes from these sources, in priority order:
 
 1. `load_paths` in the user `config.toml`.
 2. `load_paths` in `elsmith.toml` at the workspace root. `ignored_paths` excludes directories from the index, and `[diagnostics]` configures diagnostic suppression. Other keys, including `emacs_path`, are ignored and logged.
@@ -70,7 +70,7 @@ The index walks each root with `.gitignore` rules and keeps compact per-file sym
 
 ## Install and run
 
-With Nix flakes enabled, run Elsmith directly from GitHub or install it on your PATH.
+With Nix flakes enabled, run elsmith directly from GitHub or install it on your PATH.
 
 ```bash
 nix run github:conao3/rust-elsmith -- server run-server
@@ -87,7 +87,7 @@ cargo install elsmith --locked
 
 To install the current source with Cargo, use `cargo install --git https://github.com/conao3/rust-elsmith --locked`. Cargo builds from the generated Rust checked into the repository.
 
-Point your editor at `elsmith server run-server`. The server reserves stdout for LSP frames. If you installed Elsmith somewhere outside the editor's PATH, use the absolute executable path in the corresponding example.
+Point your editor at `elsmith server run-server`. The server reserves stdout for LSP frames. If you installed elsmith somewhere outside the editor's PATH, use the absolute executable path in the corresponding example.
 
 ## CLI
 
@@ -140,7 +140,7 @@ disabled = ["missing-require", "checkdoc"]
 
 In LSP settings, pass `{"diagnostics": {"disabled": ["missing-require"]}}` (or nest it under `elsmith`). Disabling all three Emacs sources skips spawning the Emacs diagnostic job on save. Diagnostic filters never affect workspace trust.
 
-To expand a project macro, call `workspace/executeCommand` with command `elsmith.expandMacro` and one argument containing `uri` and the LSP `position` of the macro name in a call. In a trusted workspace with saved dependencies, the result contains `once` and `all` with the expansions from `macroexpand-1` and `macroexpand-all`. Elsmith caches the result until the diagnostic snapshot changes.
+To expand a project macro, call `workspace/executeCommand` with command `elsmith.expandMacro` and one argument containing `uri` and the LSP `position` of the macro name in a call. In a trusted workspace with saved dependencies, the result contains `once` and `all` with the expansions from `macroexpand-1` and `macroexpand-all`. elsmith caches the result until the diagnostic snapshot changes.
 
 ## Editor setup
 
@@ -201,11 +201,11 @@ exports.activate = async function (context) {
 exports.deactivate = () => client?.stop();
 ```
 
-From the extension directory, run `npm install`, then launch the Extension Development Host with `code --new-window --extensionDevelopmentPath="$PWD" /path/to/project`. Use VS Code's **Manage Workspace Trust** command to allow the extension in that folder, then open an `.el` file. Trust in VS Code allows client activation. Emacs jobs still require an entry in the Elsmith allowlist. [VS Code Workspace Trust guide](https://code.visualstudio.com/api/extension-guides/workspace-trust)
+From the extension directory, run `npm install`, then launch the Extension Development Host with `code --new-window --extensionDevelopmentPath="$PWD" /path/to/project`. Use VS Code's **Manage Workspace Trust** command to allow the extension in that folder, then open an `.el` file. Trust in VS Code allows client activation. Emacs jobs still require an entry in the elsmith allowlist. [VS Code Workspace Trust guide](https://code.visualstudio.com/api/extension-guides/workspace-trust)
 
 ### Neovim
 
-Neovim uses the `lisp` filetype for both Emacs Lisp and Common Lisp. Match `*.el` when starting Elsmith.
+Neovim uses the `lisp` filetype for both Emacs Lisp and Common Lisp. Match `*.el` when starting elsmith.
 
 ```lua
 vim.api.nvim_create_autocmd({ "BufReadPost", "BufNewFile" }, {
@@ -224,7 +224,7 @@ vim.api.nvim_create_autocmd({ "BufReadPost", "BufNewFile" }, {
 
 ### Vim
 
-With [vim-lsp](https://github.com/prabirshrestha/vim-lsp) installed, add this to `.vimrc`. The compound filetype keeps Vim's Lisp highlighting and activates Elsmith only for `.el`. Use `:LspHover`, `:LspDefinition` and `:LspRename` from the buffer.
+With [vim-lsp](https://github.com/prabirshrestha/vim-lsp) installed, add this to `.vimrc`. The compound filetype keeps Vim's Lisp highlighting and activates elsmith only for `.el`. Use `:LspHover`, `:LspDefinition` and `:LspRename` from the buffer.
 
 ```vim
 let g:markdown_fenced_languages = get(g:, 'markdown_fenced_languages', []) + ['elisp=lisp']
@@ -341,7 +341,7 @@ nix build
 
 `make check` runs formatting, Clippy, the Lean proof build, leankeel proof hygiene for `lean/LeanRustGen/Embed/elsmith` using `leankeel.toml`, Rust tests and stdio tests for rename, call hierarchy and formatting. The formatting test compares a supported fixture with Emacs `indent-region` and checks idempotence. Stage the generated `lean/` and `.leanfran/cache/` files before this check. The Rust tests parse every `.el` and `.el.gz` file of the devShell Emacs. `make corpus` prints the corpus statistics. `make audit` checks for gaps in the theorems with leanassay. `make check-protocol` records a strict-client session and two proxy sessions in `test-out/`. One proxy session declares only push diagnostic support. The other exercises pull diagnostics, UTF-8 positions, Markdown and resolve support. Every report must have zero errors and zero warnings. `make scope-oracle` regenerates `tests/fixtures/scope/expected.json` with Emacs `elisp-scope`, and `make lexical-oracle` regenerates the `lexical-binding` fixtures.
 
-`make check-editors` runs Emacs 31.1 with vowls and Eglot and Neovim 0.12.6 against Elsmith through lsp-touchstone. The vowls session also opens a pinned copy of `vowls.el`, jumps to a definition in `vowls-server.el` and saves a lexical rename. It verifies diagnostics, completion and resolve, hover, the displayed definition and cursor in a decompressed standard-library file, rename, formatting and a zero server exit status. Logs and protocol reports are written to `test-out/editors/`. The vowls record requires zero errors and warnings on both ends. The Eglot 31.1 record includes client warnings for the `$streamingDiagnostics` extension and the empty object sent with `exit`.
+`make check-editors` runs Emacs 31.1 with vowls and Eglot and Neovim 0.12.6 against elsmith through lsp-touchstone. The vowls session also opens a pinned copy of `vowls.el`, jumps to a definition in `vowls-server.el` and saves a lexical rename. It verifies diagnostics, completion and resolve, hover, the displayed definition and cursor in a decompressed standard-library file, rename, formatting and a zero server exit status. Logs and protocol reports are written to `test-out/editors/`. The vowls record requires zero errors and warnings on both ends. The Eglot 31.1 record includes client warnings for the `$streamingDiagnostics` extension and the empty object sent with `exit`.
 
 `make bench-slo` measures a release build over stdio with the vowls source revision from the flake lock. It records one cold catalog build and 25 samples per latency metric. It measures requests both at idle and while a trusted save's Emacs job is in progress. The report in `test-out/slo.json` includes raw samples, startup median, nearest-rank p95 and whether each value meets its target.
 
