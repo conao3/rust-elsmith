@@ -24,7 +24,7 @@
   <a href="#lean-verification">Lean verification</a>
 </p>
 
-# Elsmith
+# elsmith
 
 Elsmith parses Emacs Lisp into a lossless syntax tree, resolves Lisp-2 bindings and indexes the workspace. It serves LSP over stdio and reuses unchanged forms after buffer edits.
 
