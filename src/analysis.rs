@@ -253,6 +253,8 @@ pub struct Analysis {
     pub ampersands: Vec<(usize, usize)>,
     pub symbols: Vec<(usize, usize, &'static str)>,
     pub(crate) imports: Vec<Import>,
+    /// Literal files passed to `load` or `load-file`.
+    pub(crate) loads: Vec<String>,
     pub(crate) library_hints: Vec<String>,
     pub(crate) calls: Vec<usize>,
     pub(crate) unmodeled_calls: Vec<(usize, (usize, usize))>,
@@ -1368,6 +1370,7 @@ impl<'a> Walker<'a> {
             }
             "load" | "load-file" => {
                 if let Some(file) = arg(0).and_then(|form| self.literal_file(form)) {
+                    self.out.loads.push(file.clone());
                     self.out.imports.push(Import {
                         feature: None,
                         file,
@@ -1391,26 +1394,60 @@ impl<'a> Walker<'a> {
             }
             "cl-defstruct" => self.defstruct(rest),
             "defclass" => self.defclass(rest),
-            "define-minor-mode" | "define-globalized-minor-mode" => {
+            "define-minor-mode" => {
+                // `easy-mmode.el`: the body may start with the positional
+                // INIT-VALUE, LIGHTER and KEYMAP before the keywords.
+                let mut start = 2;
+                let mut keymap = None;
+                for slot in 0..3 {
+                    match rest.get(start) {
+                        Some(form) if !self.is_keyword(form) => {
+                            self.eval(form);
+                            if slot == 2 {
+                                keymap = Some(form);
+                            }
+                            start += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                let keywords = rest.get(start..).unwrap_or_default();
+                keymap = self.keyword_value(keywords, ":keymap").or(keymap);
+                let variable = self.keyword_value(keywords, ":variable").is_some();
                 if let Some(name) = arg(0) {
-                    self.define(name, None, Space::Function, &head, Origin::Direct, false);
-                    if let Some((mode, ..)) = self.symbol(name) {
-                        let generated = Origin::Generated(head.clone());
-                        self.define(name, None, Space::Value, &head, generated.clone(), false);
-                        self.specials.insert(mode.clone());
+                    self.minor_mode(name, &head, !variable, keymap);
+                }
+                let after = self.keyword_args(keywords);
+                self.body(&rest[(start + after).min(rest.len())..]);
+            }
+            "define-globalized-minor-mode" => {
+                let keywords = rest.get(3..).unwrap_or_default();
+                let keymap = self.keyword_value(keywords, ":keymap");
+                if let Some(name) = arg(0) {
+                    self.minor_mode(name, &head, true, keymap);
+                    if self.keyword_value(keywords, ":predicate").is_some()
+                        && let Some((global, ..)) = self.symbol(name)
+                    {
+                        let stem = global.strip_suffix("-mode").unwrap_or(&global);
                         self.define(
                             name,
-                            Some(format!("{mode}-hook")),
+                            Some(format!("{stem}-modes")),
                             Space::Value,
                             &head,
-                            generated,
+                            Origin::Generated(head.clone()),
                             false,
                         );
                     }
                 }
-                let start = if head == "define-minor-mode" { 2 } else { 1 };
-                let after = self.keyword_args(rest.get(start..).unwrap_or_default());
-                self.body(&rest[(start + after).min(rest.len())..]);
+                for function in [arg(1), arg(2)].into_iter().flatten() {
+                    if self.symbol(function).is_some() {
+                        self.occurrence(function, Space::Function, Role::Reference);
+                    } else {
+                        self.function_value(function);
+                    }
+                }
+                let after = self.keyword_args(keywords);
+                self.body(&rest[(3 + after).min(rest.len())..]);
             }
             "define-derived-mode" => {
                 if let Some(name) = arg(0) {
@@ -1697,6 +1734,63 @@ impl<'a> Walker<'a> {
             } else {
                 self.eval(item);
             }
+        }
+    }
+
+    fn is_keyword(&self, form: &Form) -> bool {
+        self.symbol(form)
+            .is_some_and(|(name, ..)| name.starts_with(':'))
+    }
+
+    fn keyword_value<'f>(&self, forms: &'f [Form], keyword: &str) -> Option<&'f Form> {
+        let mut index = 0;
+        while let Some(form) = forms.get(index) {
+            let (name, ..) = self.symbol(form)?;
+            if !name.starts_with(':') {
+                return None;
+            }
+            if name == keyword {
+                return forms.get(index + 1);
+            }
+            index += 2;
+        }
+        None
+    }
+
+    /// Defines what `define-minor-mode` expands to: the mode function, the
+    /// mode variable unless `:variable` names another place, `MODE-hook`, and
+    /// `MODE-map` when the keymap is a form other than a symbol.
+    fn minor_mode(&mut self, name: &Form, head: &str, variable: bool, keymap: Option<&Form>) {
+        self.define(name, None, Space::Function, head, Origin::Direct, false);
+        let Some((mode, ..)) = self.symbol(name) else {
+            return;
+        };
+        let generated = Origin::Generated(head.to_owned());
+        if variable {
+            self.define(name, None, Space::Value, head, generated.clone(), false);
+            self.specials.insert(mode.clone());
+        }
+        self.define(
+            name,
+            Some(format!("{mode}-hook")),
+            Space::Value,
+            head,
+            generated.clone(),
+            false,
+        );
+        let symbol_keymap = keymap.is_none_or(|form| {
+            self.symbol(form).is_some()
+                || matches!(form, Form::List { items, .. } if items.is_empty())
+        });
+        if !symbol_keymap {
+            self.define(
+                name,
+                Some(format!("{mode}-map")),
+                Space::Value,
+                head,
+                generated,
+                false,
+            );
         }
     }
 
@@ -2415,6 +2509,11 @@ mod tests {
         let text = r#";; -*- lexical-binding: t -*-
 (cl-defstruct (point (:constructor point-create) (:conc-name pt-)) x (y 0))
 (define-minor-mode demo-mode "Doc." :lighter " D" (message "%s" demo-mode))
+(define-minor-mode keyed-mode "Doc." :keymap `(([remap vc-diff] . ignore)))
+(define-minor-mode shared-mode "Doc." :keymap demo-shared-map)
+(define-minor-mode legacy-mode "Doc." nil " L" (make-sparse-keymap))
+(define-minor-mode placed-mode "Doc." :variable (point) :keymap nil)
+(define-globalized-minor-mode global-keyed-mode keyed-mode keyed-turn-on :predicate t)
 (define-derived-mode child-mode prog-mode "Child")
 (defclass shape () ((area :initarg :area :accessor shape-area)))
 (defalias 'demo-alias #'point-create)
@@ -2439,6 +2538,14 @@ mod tests {
             ("demo-mode", Space::Function),
             ("demo-mode", Space::Value),
             ("demo-mode-hook", Space::Value),
+            ("keyed-mode-map", Space::Value),
+            ("legacy-mode-map", Space::Value),
+            ("placed-mode", Space::Function),
+            ("placed-mode-hook", Space::Value),
+            ("global-keyed-mode", Space::Function),
+            ("global-keyed-mode", Space::Value),
+            ("global-keyed-mode-hook", Space::Value),
+            ("global-keyed-modes", Space::Value),
             ("child-mode", Space::Function),
             ("child-mode-map", Space::Value),
             ("shape", Space::Type),
@@ -2454,6 +2561,27 @@ mod tests {
             );
         }
         assert!(!names.contains(&("make-point", Space::Function)));
+        for absent in [
+            "demo-mode-map",
+            "shared-mode-map",
+            "placed-mode-map",
+            "global-keyed-mode-map",
+            "demo-mode-on-hook",
+        ] {
+            assert!(
+                !names.contains(&(absent, Space::Value)),
+                "{absent} should not be defined"
+            );
+        }
+        assert!(!names.contains(&("placed-mode", Space::Value)));
+        let turn_on = analysis
+            .occurrence_at(at(text, "keyed-turn-on", 0))
+            .unwrap();
+        assert_eq!(turn_on.space, Space::Function);
+        let local_mode = analysis
+            .occurrence_at(at(text, "keyed-mode keyed-turn-on", 0))
+            .unwrap();
+        assert_eq!(local_mode.space, Space::Function);
         let parent = analysis.occurrence_at(at(text, "prog-mode", 0)).unwrap();
         assert_eq!(parent.space, Space::Function);
         let verbose = analysis.occurrence_at(at(text, "verbose)", 0)).unwrap();

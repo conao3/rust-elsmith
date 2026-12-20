@@ -909,3 +909,82 @@ fn server_disable_flags_suppress_codes_after_every_configuration_layer() {
     );
 }
 
+fn unknown<'a>(items: &'a [Value], name: &str) -> Option<&'a Value> {
+    items.iter().find(|item| {
+        item["code"] == "unbound-symbol"
+            && item["message"]
+                .as_str()
+                .is_some_and(|message| message.ends_with(&format!("`{name}`")))
+    })
+}
+
+#[test]
+fn required_libraries_bind_minor_mode_keymaps_and_loaded_autoloads() {
+    let Some(emacs) = emacs() else {
+        return;
+    };
+    let mut wire = Session::start(
+        json!({"textDocument": {"diagnostic": {}}}),
+        false,
+        Some(&emacs),
+    );
+    let deps = wire.dir.path().join("deps");
+    fs::create_dir(&deps).unwrap();
+    fs::write(
+        deps.join("demo-src.el"),
+        format!(
+            "{HEADER}(define-minor-mode demo-src-mode \"Doc.\"\n  :keymap `(([remap vc-diff] . ignore)))\n(define-minor-mode demo-plain-mode \"Doc.\")\n(provide 'demo-src)\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        deps.join("demo-bin.elc"),
+        b";ELC\x1f\0\0\0\n(defvar demo-bin-mode-map (byte-code \"\\300\\207\" [nil] 1) (#$ . 1))\n(defalias 'demo-bin-mode #[256 \"\\300\\207\" [nil] 2])\n(provide 'demo-bin)\n",
+    )
+    .unwrap();
+    fs::write(wire.file("elsmith.toml"), "load_paths = [\"../deps\"]\n").unwrap();
+    wire.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": uri(&wire.file("elsmith.toml")), "type": 1}]}),
+    );
+    let file = wire.file("init.el");
+    let text = format!(
+        "{HEADER}(require 'demo-src)\n(require 'demo-bin)\n(require 'cl-lib)\n(defun init-use (xs)\n  (list demo-src-mode-map demo-src-mode-hook demo-bin-mode-map demo-plain-mode-map)\n  (demo-src-mode 1)\n  (cl-remove-if #'null xs))\n"
+    );
+    fs::write(&file, &text).unwrap();
+    let other = wire.file("other.el");
+    let other_text = format!("{HEADER}(defun other-use (xs) (cl-remove-if #'null xs))\n");
+    fs::write(&other, &other_text).unwrap();
+    wire.open(&file, 1, &text);
+    wire.open(&other, 1, &other_text);
+    wire.call(
+        "textDocument/hover",
+        json!({
+            "textDocument": {"uri": uri(&file)}, "position": {"line": 4, "character": 3}
+        }),
+    );
+    let report = wire.pull(&file, None);
+    let diagnostics = items(&report["items"]);
+    for bound in [
+        "demo-src-mode-map",
+        "demo-src-mode-hook",
+        "demo-bin-mode-map",
+        "demo-src-mode",
+        "cl-remove-if",
+    ] {
+        assert!(
+            unknown(diagnostics, bound).is_none(),
+            "{bound}: {diagnostics:?}"
+        );
+    }
+    assert!(
+        unknown(diagnostics, "demo-plain-mode-map").is_some(),
+        "{diagnostics:?}"
+    );
+
+    let report = wire.pull(&other, None);
+    assert!(
+        unknown(items(&report["items"]), "cl-remove-if").is_some(),
+        "{report:?}"
+    );
+}

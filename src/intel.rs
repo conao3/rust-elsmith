@@ -738,6 +738,27 @@ impl<'a> World<'a> {
         None
     }
 
+    /// An `autoload` form in a loaded library binds the function, unlike
+    /// `declare-function`.
+    fn find_library_autoload<'s>(
+        libraries: &'s [Arc<LibrarySummary>],
+        name: &str,
+        space: Space,
+    ) -> Option<(&'s LibrarySummary, &'s LibraryDefinition)> {
+        libraries.iter().find_map(|library| {
+            library
+                .definitions
+                .iter()
+                .find(|definition| {
+                    definition.name == name
+                        && definition.space == space
+                        && definition.declaration
+                        && definition.kind == "autoload"
+                })
+                .map(|definition| (library.as_ref(), definition))
+        })
+    }
+
     fn library_info(
         &self,
         catalog: &Catalog,
@@ -842,7 +863,8 @@ impl<'a> World<'a> {
         let loaded = libraries.get_or_insert_with(|| {
             catalog.required_libraries(&here.analysis.referenced_libraries())
         });
-        let (_, definition) = Self::find_library_definition(loaded, name, space, false)?;
+        let (_, definition) = Self::find_library_definition(loaded, name, space, false)
+            .or_else(|| Self::find_library_autoload(loaded, name, space))?;
         let usage = (space == Space::Function
             && kind_from_kind_name(&definition.kind) == Kind::Function)
             .then(|| definition.usage.clone().map(Cow::Owned))

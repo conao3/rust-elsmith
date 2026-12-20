@@ -104,6 +104,8 @@ pub struct LibrarySummary {
     pub source_path: Option<PathBuf>,
     pub definitions: Vec<LibraryDefinition>,
     pub requires: Vec<String>,
+    /// Libraries that loading this one also loads with `load`.
+    pub loads: Vec<String>,
 }
 
 pub struct Catalog {
@@ -503,9 +505,14 @@ impl Catalog {
             }
             let prefix = format!("{seed}-");
             let mut sub_queue: VecDeque<String> = summary
-                .requires
+                .loads
                 .iter()
-                .filter(|req| req.starts_with(&prefix))
+                .chain(
+                    summary
+                        .requires
+                        .iter()
+                        .filter(|req| req.starts_with(&prefix)),
+                )
                 .cloned()
                 .collect();
             out.push(summary);
@@ -524,11 +531,12 @@ impl Catalog {
                     continue;
                 }
                 sub_count += 1;
-                for req in &sub_summary.requires {
-                    if req.starts_with(&prefix)
-                        && !seen_names.contains(req)
-                        && !self.preloaded.contains(req)
-                    {
+                let prefixed = sub_summary
+                    .requires
+                    .iter()
+                    .filter(|req| req.starts_with(&prefix));
+                for req in sub_summary.loads.iter().chain(prefixed) {
+                    if !seen_names.contains(req) && !self.preloaded.contains(req) {
                         sub_queue.push_back(req.clone());
                     }
                 }
@@ -688,10 +696,19 @@ fn read_library_summary(path: &Path) -> Option<LibrarySummary> {
             source_path: None,
             definitions,
             requires,
+            loads: Vec::new(),
         });
     }
     let text = read_library_text(path)?;
     Some(summarize_source_library(path, &text))
+}
+
+fn library_stem(target: &str) -> &str {
+    target
+        .strip_suffix(".el.gz")
+        .or_else(|| target.strip_suffix(".elc"))
+        .or_else(|| target.strip_suffix(".el"))
+        .unwrap_or(target)
 }
 
 fn summarize_source_library(path: &Path, text: &str) -> LibrarySummary {
@@ -724,22 +741,26 @@ fn summarize_source_library(path: &Path, text: &str) -> LibrarySummary {
     let mut seen = HashSet::new();
     let mut requires = Vec::new();
     for import in &analysis.imports {
-        let target = import.feature.as_deref().unwrap_or(&import.file);
-        let stem = target
-            .strip_suffix(".el.gz")
-            .or_else(|| target.strip_suffix(".elc"))
-            .or_else(|| target.strip_suffix(".el"))
-            .unwrap_or(target);
+        let stem = library_stem(import.feature.as_deref().unwrap_or(&import.file));
         if !stem.is_empty() && seen.insert(stem.to_owned()) {
             requires.push(stem.to_owned());
         }
     }
     requires.shrink_to_fit();
+    let mut loads = Vec::new();
+    for file in &analysis.loads {
+        let stem = library_stem(file);
+        if !stem.is_empty() && !loads.iter().any(|load| load == stem) {
+            loads.push(stem.to_owned());
+        }
+    }
+    loads.shrink_to_fit();
     LibrarySummary {
         path: path.to_owned(),
         source_path: Some(path.to_owned()),
         definitions,
         requires,
+        loads,
     }
 }
 
