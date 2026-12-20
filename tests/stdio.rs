@@ -212,6 +212,13 @@ fn file_check_and_trust_use_pascal_case_and_cli_exit_codes() {
             .code(),
         Some(254)
     );
+    let bad_server_disable = run(&["server", "run-server", "--disable", "disable"]);
+    assert_eq!(bad_server_disable.status.code(), Some(254));
+    assert!(bad_server_disable.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&bad_server_disable.stderr)
+            .contains("Unknown diagnostic `disable`")
+    );
     assert_eq!(
         run(&["server", "run-server", "--log-file", "missing/log"])
             .status

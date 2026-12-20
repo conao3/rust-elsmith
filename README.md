@@ -92,7 +92,7 @@ Point your editor at `elsmith server run-server`. The server reserves stdout for
 ## CLI
 
 ```text
-elsmith server run-server [--emacs PATH] [--log-file PATH]
+elsmith server run-server [--emacs PATH] [--log-file PATH] [--disable CODE]...
 elsmith check check-file --file PATH|- [--emacs PATH] [--fail-on error|warning] [--disable CODE]...
 elsmith catalog build-catalog [--emacs PATH] [--force]
 elsmith catalog show-catalog [--emacs PATH]
@@ -129,7 +129,7 @@ Code actions can prefix an unused lexical local with `_` or insert a `require` f
 
 ### Suppressing diagnostics
 
-Static diagnostic codes (`syntax`, `footer-lexical-binding`, `unused-local`, `missing-require`, `unbound-symbol`, `arity`, `emacs-version-requirement`) and trusted Emacs diagnostic sources (`byte-compile` / `elsmith-bytecomp`, `checkdoc` / `elsmith-checkdoc`, `package-lint` / `elsmith-package-lint`) can be disabled in `$XDG_CONFIG_HOME/elsmith/config.toml`, in the workspace `elsmith.toml`, or through LSP `initializationOptions` and `workspace/didChangeConfiguration`. Later layers merge on top of earlier ones, and `enabled` re-enables an entry disabled by an earlier layer.
+Static diagnostic codes (`syntax`, `footer-lexical-binding`, `unused-local`, `missing-require`, `unbound-symbol`, `arity`, `emacs-version-requirement`) and trusted Emacs diagnostic sources (`byte-compile` / `elsmith-bytecomp`, `checkdoc` / `elsmith-checkdoc`, `package-lint` / `elsmith-package-lint`) can be disabled in `$XDG_CONFIG_HOME/elsmith/config.toml`, in the workspace `elsmith.toml`, or through LSP `initializationOptions` and `workspace/didChangeConfiguration`. Later layers merge on top of earlier ones, and `enabled` re-enables an entry disabled by an earlier layer. Repeat `--disable CODE` on `server run-server` to suppress a code after every layer; `enabled` cannot re-enable it. An unknown code passed to `--disable` exits with 254. The key is `disabled`, not `disable`. Unknown keys of `config.toml`, of `elsmith.toml`, of their `[diagnostics]` tables and of the LSP `diagnostics` settings, and unknown codes in any of them, are ignored and written to the server log (`--log-file` or `--debug`).
 
 ```toml
 # elsmith.toml or $XDG_CONFIG_HOME/elsmith/config.toml

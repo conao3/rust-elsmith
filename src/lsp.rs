@@ -27,6 +27,8 @@ mod refactoring;
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     pub emacs: Option<PathBuf>,
+    /// Codes from `--disable`, applied after every configuration layer.
+    pub disabled: DiagnosticFilter,
 }
 
 enum Loader<T> {
@@ -161,6 +163,7 @@ impl<'a> Server<'a> {
         if let Some(config) = &self.client_diagnostics {
             filter.apply(config, &mut notes, "workspace/didChangeConfiguration");
         }
+        filter.merge(&self.options.disabled);
         filter
     }
 
@@ -252,6 +255,9 @@ impl<'a> Server<'a> {
         let user = self.user_config();
         let mut user_diagnostics = DiagnosticFilter::default();
         let mut notes = Vec::new();
+        for key in &user.unknown.0 {
+            notes.push(format!("config.toml key `{key}` is ignored"));
+        }
         user_diagnostics.apply(&user.diagnostics, &mut notes, "config.toml");
         for note in notes {
             let _ = writeln!(self.log, "{note}");

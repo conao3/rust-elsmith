@@ -34,6 +34,15 @@ fn emacs() -> Option<PathBuf> {
 
 impl Session {
     fn start(capabilities: Value, trusted: bool, emacs: Option<&Path>) -> Self {
+        Self::start_with_args(capabilities, trusted, emacs, &[])
+    }
+
+    fn start_with_args(
+        capabilities: Value,
+        trusted: bool,
+        emacs: Option<&Path>,
+        args: &[&str],
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("workspace");
         fs::create_dir(&root).unwrap();
@@ -42,7 +51,7 @@ impl Session {
             Allowlist::add(&config, &root).unwrap();
         }
         let mut command = Command::new(env!("CARGO_BIN_EXE_elsmith"));
-        command.args(["server", "run-server", "--debug"]);
+        command.args(["server", "run-server", "--debug"]).args(args);
         if let Some(emacs) = emacs {
             command.arg("--emacs").arg(emacs);
         } else {
@@ -858,3 +867,45 @@ fn diagnostic_controls_suppress_configured_static_and_oracle_findings() {
     );
     code(diagnostics, "missing-require");
 }
+
+#[test]
+fn server_disable_flags_suppress_codes_after_every_configuration_layer() {
+    let mut wire = Session::start_with_args(
+        json!({"textDocument": {"diagnostic": {}}}),
+        false,
+        None,
+        &[
+            "--disable",
+            "unused-local",
+            "--disable",
+            "footer-lexical-binding",
+        ],
+    );
+    let file = wire.file("sample.el");
+    let text = format!("{HEADER}(defun one (x) x)\n(let ((unused 0)) (one))\n");
+    fs::write(&file, &text).unwrap();
+    wire.open(&file, 1, &text);
+    let report = wire.pull(&file, None);
+    let diagnostics = items(&report["items"]);
+    code(diagnostics, "arity");
+    assert!(
+        diagnostics
+            .iter()
+            .all(|item| item["code"] != "unused-local"),
+        "{diagnostics:?}"
+    );
+
+    wire.notify(
+        "workspace/didChangeConfiguration",
+        json!({"settings": {"diagnostics": {"enabled": ["unused-local"], "disabled": ["arity"]}}}),
+    );
+    let updated = wire.pull(&file, None);
+    let diagnostics = items(&updated["items"]);
+    assert!(
+        diagnostics
+            .iter()
+            .all(|item| item["code"] != "unused-local" && item["code"] != "arity"),
+        "{diagnostics:?}"
+    );
+}
+

@@ -38,12 +38,43 @@ pub fn canonical_diagnostic_name(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// The keys of a table that no field reads, so that they can be reported.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnknownKeys(pub Vec<String>);
+
+impl<'de> Deserialize<'de> for UnknownKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Keys;
+        impl<'de> serde::de::Visitor<'de> for Keys {
+            type Value = UnknownKeys;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a table")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<UnknownKeys, A::Error> {
+                let mut keys = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                    keys.push(key);
+                }
+                keys.sort();
+                Ok(UnknownKeys(keys))
+            }
+        }
+        deserializer.deserialize_map(Keys)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct DiagnosticsConfig {
     #[serde(default)]
     pub disabled: Vec<String>,
     #[serde(default)]
     pub enabled: Vec<String>,
+    #[serde(flatten)]
+    pub unknown: UnknownKeys,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -53,6 +84,11 @@ pub struct DiagnosticFilter {
 
 impl DiagnosticFilter {
     pub fn apply(&mut self, config: &DiagnosticsConfig, notes: &mut Vec<String>, origin: &str) {
+        for key in &config.unknown.0 {
+            notes.push(format!(
+                "{origin}: diagnostics key `{key}` is ignored; expected `disabled` or `enabled`"
+            ));
+        }
         for raw in &config.disabled {
             match canonical_diagnostic_name(raw) {
                 Some(canon) => {
@@ -88,6 +124,10 @@ impl DiagnosticFilter {
         Ok(())
     }
 
+    pub fn merge(&mut self, other: &DiagnosticFilter) {
+        self.disabled.extend(other.disabled.iter().cloned());
+    }
+
     pub fn is_disabled(&self, code_or_source: &str) -> bool {
         canonical_diagnostic_name(code_or_source).is_some_and(|canon| self.disabled.contains(canon))
     }
@@ -117,9 +157,16 @@ pub fn diagnostics_from_lsp_value(value: &Value) -> Option<DiagnosticsConfig> {
             })
             .unwrap_or_default()
     };
+    let mut unknown: Vec<String> = object
+        .keys()
+        .filter(|key| !matches!(key.as_str(), "disabled" | "enabled"))
+        .cloned()
+        .collect();
+    unknown.sort();
     Some(DiagnosticsConfig {
         disabled: read_list("disabled"),
         enabled: read_list("enabled"),
+        unknown: UnknownKeys(unknown),
     })
 }
 
@@ -131,6 +178,8 @@ pub struct UserConfig {
     pub load_paths: Vec<PathBuf>,
     #[serde(default)]
     pub diagnostics: DiagnosticsConfig,
+    #[serde(flatten)]
+    pub unknown: UnknownKeys,
 }
 
 impl UserConfig {
@@ -665,7 +714,7 @@ mod tests {
         let user = UserConfig {
             diagnostics: DiagnosticsConfig {
                 disabled: vec!["checkdoc".into(), "package-lint".into()],
-                enabled: Vec::new(),
+                ..DiagnosticsConfig::default()
             },
             ..UserConfig::default()
         };
@@ -685,5 +734,73 @@ mod tests {
         combined.apply(&lsp_cfg, &mut notes, "lsp");
         assert!(!combined.oracle_enabled());
         assert!(notes.is_empty());
+    }
+    #[test]
+    fn unknown_diagnostic_keys_are_reported_and_do_not_disable() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.toml"),
+            "colour = true\n[diagnostics]\ndisable = [\"missing-require\"]\n",
+        )
+        .unwrap();
+        let user = UserConfig::load(dir.path()).unwrap();
+        assert_eq!(user.unknown, UnknownKeys(vec!["colour".into()]));
+        assert_eq!(
+            user.diagnostics.unknown,
+            UnknownKeys(vec!["disable".into()])
+        );
+        assert!(user.diagnostics.disabled.is_empty());
+
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("elsmith.toml"),
+            "[diagnostics]\nenable = [\"checkdoc\"]\n",
+        )
+        .unwrap();
+        let env = resolve(root.path(), &inputs(&user));
+        assert!(!env.diagnostics.is_disabled("missing-require"));
+        for origin in ["config.toml", "elsmith.toml"] {
+            assert!(
+                env.notes.iter().any(|note| note.starts_with(origin)
+                    && note.contains("is ignored; expected `disabled` or `enabled`")),
+                "{origin}: {:?}",
+                env.notes
+            );
+        }
+
+        let lsp_cfg =
+            diagnostics_from_lsp_value(&json!({"diagnostics": {"disable": ["arity"]}})).unwrap();
+        let mut filter = DiagnosticFilter::default();
+        let mut notes = Vec::new();
+        filter.apply(&lsp_cfg, &mut notes, "initializationOptions");
+        assert!(!filter.is_disabled("arity"));
+        assert_eq!(
+            notes,
+            vec![
+                "initializationOptions: diagnostics key `disable` is ignored; expected `disabled` or `enabled`"
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_adds_strictly_validated_disabled_codes() {
+        let mut cli = DiagnosticFilter::default();
+        cli.disable_strict(&["missing-require".into(), "checkdoc".into()])
+            .unwrap();
+        assert!(cli.disable_strict(&["disable".into()]).is_err());
+        let mut filter = DiagnosticFilter::default();
+        filter.apply(
+            &DiagnosticsConfig {
+                disabled: vec!["arity".into()],
+                ..DiagnosticsConfig::default()
+            },
+            &mut Vec::new(),
+            "config.toml",
+        );
+        filter.merge(&cli);
+        assert!(filter.is_disabled("arity"));
+        assert!(filter.is_disabled("missing-require"));
+        assert!(filter.is_disabled("elsmith-checkdoc"));
+        assert!(filter.oracle_enabled());
     }
 }

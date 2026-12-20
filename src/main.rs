@@ -70,6 +70,9 @@ enum Server {
         emacs: Option<PathBuf>,
         #[arg(long, value_name = "PATH")]
         log_file: Option<PathBuf>,
+        /// Suppress a diagnostic code (repeatable), e.g. --disable missing-require.
+        #[arg(long = "disable", value_name = "CODE")]
+        disable: Vec<String>,
     },
 }
 
@@ -263,7 +266,15 @@ fn classify_cli_error(error: io::Error) -> (u8, io::Error) {
 fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
     let mut exit_code = 0;
     let value = match cli.command {
-        Command::Server(Server::RunServer { emacs, log_file }) => {
+        Command::Server(Server::RunServer {
+            emacs,
+            log_file,
+            disable,
+        }) => {
+            let mut disabled = DiagnosticFilter::default();
+            disabled
+                .disable_strict(&disable)
+                .map_err(|message| (254, io::Error::new(io::ErrorKind::InvalidInput, message)))?;
             let mut log: Box<dyn Write> = match log_file {
                 Some(path) => Box::new(
                     OpenOptions::new()
@@ -279,7 +290,7 @@ fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
                 io::BufReader::new(io::stdin()),
                 io::stdout().lock(),
                 &mut log,
-                lsp::Options { emacs },
+                lsp::Options { emacs, disabled },
             )
             .map_err(|err| (255, err))?;
             return Ok(result as u8);
