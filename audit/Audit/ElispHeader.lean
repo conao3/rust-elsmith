@@ -1,4 +1,4 @@
-import Assay
+import Leanassay
 import LeanRustGen.Embed.elsmith.ha8db4027247d97c4.proved
 
 def headerPieces : Array String :=

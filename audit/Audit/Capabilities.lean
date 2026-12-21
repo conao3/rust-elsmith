@@ -1,4 +1,4 @@
-import Assay
+import Leanassay
 import LeanRustGen.Embed.elsmith.h415003eb60708adb.proved
 
 deriving instance Inhabited for proved.Session

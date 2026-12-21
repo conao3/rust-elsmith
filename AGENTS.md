@@ -43,7 +43,7 @@ The position and replacement proofs adapt the structural models from [lsp-touchs
 
 ## Mutation audit
 
-`audit/Audit/` runs `#assay` for every generated function called by Rust and for the helpers of the cookie scanner, the rename check and the active parameter. The audit uses Lean 4.35.0 and [leanassay](https://github.com/conao3/lean-leanassay/tree/bec28b8c18267608db23af7d22b989170011a2d2). `make audit` runs Lake with `--wfail` and requires zero warnings, holes, untested mutants and timeouts. Equivalent mutants are based on the inputs tested.
+`audit/Audit/` runs `#assay` for every generated function called by Rust and for the helpers of the cookie scanner, the rename check and the active parameter. The audit uses Lean 4.35.0 and [leanassay](https://github.com/conao3/lean-leanassay/tree/da091b2d76c449ecb2894de1e7f9650c5a2edb0f). `make audit` runs Lake with `--wfail` and requires zero warnings, holes, untested mutants and timeouts. Equivalent mutants are based on the inputs tested.
 
 | Function | Mutants | Killed | Holes | Equivalent | Untyped |
 | --- | ---: | ---: | ---: | ---: | ---: |

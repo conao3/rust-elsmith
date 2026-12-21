@@ -294,7 +294,7 @@ roots = ["elsmith.toml", ".git"]
 
 Lean proves the rules for position and edit boundaries, document replacement, lifecycle transitions and response claims, capability negotiation, the `lexical-binding` cookie, Lisp-2 resolution and capture checks, the active signature parameter and diagnostic snapshot acceptance. [leanfran](https://github.com/conao3/lean-leanfran) generates the Rust implementations. The syntax tree, JSON and stdio transport, the atomic response claim and filesystem integration run in Rust and have integration tests.
 
-`make audit` runs [leanassay](https://github.com/conao3/lean-leanassay/tree/bec28b8c18267608db23af7d22b989170011a2d2)'s `#assay` against the generated functions that Rust calls and against selected helpers. Lake treats audit warnings as errors. Equivalent mutants match the original on the inputs tested. Lean's type checker rejects the untyped mutants.
+`make audit` runs [leanassay](https://github.com/conao3/lean-leanassay/tree/da091b2d76c449ecb2894de1e7f9650c5a2edb0f)'s `#assay` against the generated functions that Rust calls and against selected helpers. Lake treats audit warnings as errors. Equivalent mutants match the original on the inputs tested. Lean's type checker rejects the untyped mutants.
 
 | Function | Mutants | Killed | Holes | Equivalent | Untyped |
 | --- | ---: | ---: | ---: | ---: | ---: |

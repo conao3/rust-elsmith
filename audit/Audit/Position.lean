@@ -1,4 +1,4 @@
-import Assay
+import Leanassay
 import LeanRustGen.Embed.elsmith.h3bb0016c750440d9.proved
 
 instance (priority := high) : Plausible.Arbitrary String where
