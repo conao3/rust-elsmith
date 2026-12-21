@@ -344,18 +344,18 @@ fn navigates_within_a_file_over_stdio() {
 fn file_check_accepts_stdin_and_optionally_fails_at_a_diagnostic_threshold() {
     let temp = tempfile::tempdir().unwrap();
     let run = |input: &[u8], args: &[&str]| {
-        let mut child = binary()
+        // Invalid options can make the child exit before it reads stdin.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(input).unwrap();
+        drop(writer);
+        binary()
             .args(["check", "check-file", "--file", "-"])
             .args(args)
             .env("PATH", "")
             .env("ELSMITH_CONFIG_DIR", temp.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(input).unwrap();
-        child.wait_with_output().unwrap()
+            .stdin(reader)
+            .output()
+            .unwrap()
     };
 
     let warning = b";; -*- lexical-binding: t; -*-\r\n(let ((unused 1)) nil)\r\n";

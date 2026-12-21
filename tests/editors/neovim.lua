@@ -57,7 +57,9 @@ for _, item in ipairs(completion.items) do
   if item.label == "seq-filter" then candidate = item; break end
 end
 assert(candidate and request("completionItem/resolve", candidate).documentation)
-vim.lsp.diagnostic._refresh(buffer, client.id)
+assert(client:request("textDocument/diagnostic", {
+  textDocument = vim.lsp.util.make_text_document_params(buffer),
+}, nil, buffer))
 wait(function()
   for _, diagnostic in ipairs(vim.diagnostic.get(buffer)) do
     if diagnostic.source == "elsmith" and diagnostic.message:find("elsmith%-editor%-unused") then
