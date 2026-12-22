@@ -189,27 +189,6 @@ fn opaque_mentions(
     })
 }
 
-fn special(world: &World, open_views: &[View], open_paths: &HashSet<PathBuf>, name: &str) -> bool {
-    world
-        .catalog
-        .and_then(|catalog| catalog.variable(name))
-        .is_some_and(|var| var.special)
-        || open_views.iter().any(|view| {
-            view.analysis
-                .definitions
-                .iter()
-                .any(|def| def.space == Space::Value && def.name == name)
-        })
-        || world
-            .closed_files_defining(name, open_paths)
-            .iter()
-            .any(|file| {
-                file.definitions
-                    .iter()
-                    .any(|def| def.space == Space::Value && def.name == name)
-            })
-}
-
 fn selected_spans<'a>(occurrences: impl Iterator<Item = &'a Occurrence>) -> Option<Vec<Span>> {
     let mut spans = occurrences
         .map(|occ| regular(occ).then_some((occ.start, occ.end)))
@@ -464,6 +443,7 @@ pub(crate) fn request(
     }
     let open_views = world.open_views();
     let open_paths = world.open_paths();
+    let mut libraries = None;
     let edits = if let Some(id) = target.binder {
         let binder = &view.analysis.binders[id];
         let region = enclosing_form(view.tree, binder.start)?;
@@ -471,8 +451,19 @@ pub(crate) fn request(
         if view.tree.errors() > 0
             || view.analysis.keyword_binders.contains(&id)
             || (binder.space == Space::Value
-                && (special(world, &open_views, &open_paths, &target.name)
-                    || special(world, &open_views, &open_paths, name)))
+                && (world.is_special_variable(
+                    view,
+                    &target.name,
+                    &open_views,
+                    &open_paths,
+                    &mut libraries,
+                ) || world.is_special_variable(
+                    view,
+                    name,
+                    &open_views,
+                    &open_paths,
+                    &mut libraries,
+                )))
             || opaque_mentions(
                 world,
                 &open_views,

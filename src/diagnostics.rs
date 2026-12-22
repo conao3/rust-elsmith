@@ -182,56 +182,96 @@ pub(crate) fn collect_with_filter<'a>(
         .filter(|site| site.role != Role::Binding)
         .filter_map(|site| site.binder)
         .collect();
-    let uncertain = view.analysis.occurrences.iter().any(|site| !site.certain);
-    if !uncertain && syntax_valid {
-        for binder in &view.analysis.binders {
-            if binder.space != Space::Value
-                || binder.dynamic
-                || binder.name.starts_with('_')
-                || references.contains(&binder.id)
-                || world
-                    .catalog
-                    .and_then(|catalog| catalog.variable(&binder.name))
-                    .is_some_and(|variable| variable.special)
-            {
-                continue;
+    let open_views = world.open_views();
+    let open_paths = world.open_paths();
+    let mut libraries = None;
+    if syntax_valid {
+        let mut top_spans = Vec::new();
+        let mut cursor = 0;
+        for node in &view.tree.root.children {
+            let end = cursor + node.len;
+            if !node.kind.is_trivia() {
+                top_spans.push((cursor, end));
             }
-            let mut item = warning(
-                &lines,
-                (binder.start, binder.end),
-                "unused-local",
-                format!("Unused local variable `{}`", binder.name),
-            );
-            let replacement = format!("_{}", binder.name);
-            if view.text.get(binder.start..binder.end) == Some(binder.name.as_str())
-                && view.analysis.shorthands.is_empty()
-                && !world
-                    .catalog
-                    .and_then(|catalog| catalog.variable(&replacement))
-                    .is_some_and(|variable| variable.special)
-                && view
-                    .analysis
-                    .occurrence_at(binder.start)
-                    .is_some_and(|target| {
-                        can_rename_local_at(
-                            view.text,
-                            view.tree,
-                            view.analysis,
-                            target,
-                            &replacement,
-                        )
-                    })
-            {
-                item.action = Some(Action {
-                    title: format!("Rename `{}` to `{replacement}`", binder.name),
-                    kind: "quickfix",
-                    edit: json!([{
-                        "range": lines.range(binder.start, binder.end),
-                        "newText": replacement,
-                    }]),
-                });
+            cursor = end;
+        }
+        let mut top_uncertain = vec![false; top_spans.len()];
+        let mut loose_uncertain = false;
+        for site in &view.analysis.occurrences {
+            if !site.certain {
+                let idx = top_spans.partition_point(|&(_, end)| end <= site.start);
+                if top_spans
+                    .get(idx)
+                    .is_some_and(|&(start, end)| start <= site.start && site.start < end)
+                {
+                    top_uncertain[idx] = true;
+                } else {
+                    loose_uncertain = true;
+                }
             }
-            out.push(item);
+        }
+        if !loose_uncertain {
+            for binder in &view.analysis.binders {
+                let idx = top_spans.partition_point(|&(_, end)| end <= binder.start);
+                if top_spans.get(idx).is_none_or(|&(start, end)| {
+                    binder.start < start || binder.start >= end || top_uncertain[idx]
+                }) {
+                    continue;
+                }
+                if binder.space != Space::Value
+                    || binder.dynamic
+                    || binder.name.starts_with('_')
+                    || references.contains(&binder.id)
+                    || world.is_special_variable(
+                        view,
+                        &binder.name,
+                        &open_views,
+                        &open_paths,
+                        &mut libraries,
+                    )
+                {
+                    continue;
+                }
+                let mut item = warning(
+                    &lines,
+                    (binder.start, binder.end),
+                    "unused-local",
+                    format!("Unused local variable `{}`", binder.name),
+                );
+                let replacement = format!("_{}", binder.name);
+                if view.text.get(binder.start..binder.end) == Some(binder.name.as_str())
+                    && view.analysis.shorthands.is_empty()
+                    && !world.is_special_variable(
+                        view,
+                        &replacement,
+                        &open_views,
+                        &open_paths,
+                        &mut libraries,
+                    )
+                    && view
+                        .analysis
+                        .occurrence_at(binder.start)
+                        .is_some_and(|target| {
+                            can_rename_local_at(
+                                view.text,
+                                view.tree,
+                                view.analysis,
+                                target,
+                                &replacement,
+                            )
+                        })
+                {
+                    item.action = Some(Action {
+                        title: format!("Rename `{}` to `{replacement}`", binder.name),
+                        kind: "quickfix",
+                        edit: json!([{
+                            "range": lines.range(binder.start, binder.end),
+                            "newText": replacement,
+                        }]),
+                    });
+                }
+                out.push(item);
+            }
         }
     }
 
@@ -241,9 +281,6 @@ pub(crate) fn collect_with_filter<'a>(
         .iter()
         .filter_map(|import| import.feature.as_deref())
         .collect();
-    let open_views = world.open_views();
-    let open_paths = world.open_paths();
-    let mut libraries = None;
     let mut symbols = HashMap::new();
     for occurrence in &view.analysis.occurrences {
         if !occurrence.certain

@@ -973,3 +973,205 @@ fn real_emacs_required_eglot_symbols_resolve_without_unbound_warnings() {
     let diagnostics = by_id(&replies, 12)["items"].as_array().unwrap();
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn completion_resolve_validates_unique_feature_and_preserves_crlf() {
+    let install = Install::new();
+    fs::write(
+        install.workspace.join("evil.el"),
+        ";;; -*- lexical-binding: t -*-\n\
+         (defun evil-helper () \"Evil.\" 1)\n\
+         (provide 'evil\\)\\(shell-command\\ \\\"id\\\"\\))\n",
+    )
+    .unwrap();
+    let subdir = install.workspace.join("unlisted-dir");
+    fs::create_dir_all(&subdir).unwrap();
+    fs::write(
+        subdir.join("offpath.el"),
+        ";;; -*- lexical-binding: t -*-\n\
+         (defun offpath-helper () \"Off load-path.\" 1)\n\
+         (provide 'offpath)\n",
+    )
+    .unwrap();
+
+    let crlf_uri = install.uri("crlf.el");
+    let crlf_text =
+        ";; -*- lexical-binding: nil\r\n(require 'sibling)\r\n(defun crlf-run ()\r\n  ())\r\n";
+    let broken_uri = install.uri("broken.el");
+    let broken_text = ";;; -*- lexical-binding: t -*-\n(defun broken-run ()\n  (\n";
+    let capabilities = json!({
+        "textDocument": {
+            "completion": {
+                "completionItem": {
+                    "resolveSupport": {"properties": ["additionalTextEdits"]}
+                }
+            }
+        }
+    });
+
+    let mut messages = initialize(&install.workspace, capabilities.clone()).to_vec();
+    messages.push(open(&crlf_uri, crlf_text));
+    messages.push(open(&broken_uri, broken_text));
+    messages.push(request(
+        10,
+        "textDocument/completion",
+        json!({"textDocument": {"uri": crlf_uri}, "position": {"line": 3, "character": 3}}),
+    ));
+    messages.push(request(
+        11,
+        "textDocument/completion",
+        json!({"textDocument": {"uri": broken_uri}, "position": {"line": 2, "character": 3}}),
+    ));
+    messages.extend(finish());
+    let (_, replies) = install.session(Some(&install.emacs), &messages);
+
+    let find_item = |id: u32, label: &str| {
+        by_id(&replies, id)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["label"] == label)
+            .unwrap()
+            .clone()
+    };
+    let evil_item = find_item(10, "evil-helper");
+    let offpath_item = find_item(10, "offpath-helper");
+    let disk_crlf_item = find_item(10, "disk-only");
+    let disk_broken_item = find_item(11, "disk-only");
+
+    let mut messages = initialize(&install.workspace, capabilities).to_vec();
+    messages.push(open(&crlf_uri, crlf_text));
+    messages.push(open(&broken_uri, broken_text));
+    messages.push(request(20, "completionItem/resolve", evil_item));
+    messages.push(request(21, "completionItem/resolve", offpath_item));
+    messages.push(request(22, "completionItem/resolve", disk_crlf_item));
+    messages.push(request(23, "completionItem/resolve", disk_broken_item));
+    messages.extend(finish());
+    let (_, replies) = install.session(Some(&install.emacs), &messages);
+
+    assert!(
+        by_id(&replies, 20).get("additionalTextEdits").is_none(),
+        "escaped feature name must never produce additionalTextEdits"
+    );
+    assert!(
+        by_id(&replies, 21).get("additionalTextEdits").is_none(),
+        "provider outside load_paths must not produce additionalTextEdits"
+    );
+    assert!(
+        by_id(&replies, 23).get("additionalTextEdits").is_none(),
+        "buffer with syntax errors must not receive automatic require edits"
+    );
+    let edits = by_id(&replies, 22)["additionalTextEdits"]
+        .as_array()
+        .unwrap();
+    assert_eq!(edits.len(), 1);
+    let inserted = edits[0]["newText"].as_str().unwrap();
+    assert_eq!(inserted, "\r\n(require 'disk)");
+    let insert_at = crlf_text.find("(require 'sibling)").unwrap() + "(require 'sibling)".len();
+    let mut updated = crlf_text.to_owned();
+    updated.insert_str(insert_at, inserted);
+    assert_eq!(
+        elsmith::elisp_header::lexical_cookie(&updated).cookie,
+        elsmith::elisp_header::Cookie::Dynamic
+    );
+}
+
+#[test]
+fn special_variables_and_forward_macros_do_not_corrupt_unused_local_or_rename() {
+    let install = Install::new();
+    let lib_src = "(defvar fake-url-method \"GET\")\n\
+                   (defun fake-url-fetch () fake-url-method)\n\
+                   (provide 'fake-url)\n";
+    fs::write(
+        install.lisp.join("emacs-lisp/fake-url.el.gz"),
+        gzip(lib_src),
+    )
+    .unwrap();
+    fs::write(
+        install.workspace.join("defs.el"),
+        ";;; -*- lexical-binding: t -*-\n\
+         (defvar pkg-special-flag nil)\n\
+         (provide 'defs)\n",
+    )
+    .unwrap();
+
+    let use_path = install.workspace.join("use.el");
+    let text = ";;; use.el --- Demo -*- lexical-binding: t -*-\n\
+                (require 'fake-url)\n\
+                (require 'defs)\n\
+                (defun use-dynamic ()\n\
+                  (let ((fake-url-method \"POST\")\n\
+                        (pkg-special-flag t))\n\
+                    (fake-url-fetch)))\n\
+                (defun use-forward-macro ()\n\
+                  (let ((sym 1))\n\
+                    (later-macro sym)))\n\
+                (defun use-unrelated ()\n\
+                  (let ((dead-local 1))\n\
+                    42))\n\
+                (defmacro later-macro (var)\n\
+                  `(1+ ,var))\n";
+    fs::write(&use_path, text).unwrap();
+    let uri = install.uri("use.el");
+    let doc = json!({"uri": uri});
+
+    let mut messages = initialize(
+        &install.workspace,
+        json!({"textDocument": {"diagnostic": {}}}),
+    )
+    .to_vec();
+    messages.push(open(&uri, text));
+    messages.push(request(
+        11,
+        "textDocument/rename",
+        json!({
+            "textDocument": doc,
+            "position": at(text, "dead-local"),
+            "newName": "fake-url-method"
+        }),
+    ));
+    messages.push(request(
+        12,
+        "textDocument/rename",
+        json!({
+            "textDocument": doc,
+            "position": at(text, "dead-local"),
+            "newName": "pkg-special-flag"
+        }),
+    ));
+    messages.push(request(
+        13,
+        "textDocument/rename",
+        json!({
+            "textDocument": doc,
+            "position": at(text, "dead-local"),
+            "newName": "clean-local"
+        }),
+    ));
+    messages.push(request(
+        10,
+        "textDocument/diagnostic",
+        json!({"textDocument": doc}),
+    ));
+    messages.extend(finish());
+    let (_, replies) = install.session(Some(&install.emacs), &messages);
+
+    let diagnostics = by_id(&replies, 10)["items"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "unused-local");
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("dead-local"),
+        "{diagnostics:?}"
+    );
+    let error_code = |id: u32| {
+        replies.iter().find(|reply| reply["id"] == id).unwrap()["error"]["code"]
+            .as_i64()
+            .unwrap()
+    };
+    assert_eq!(error_code(11), -32803);
+    assert_eq!(error_code(12), -32803);
+    assert!(by_id(&replies, 13)["changes"][&uri].is_array());
+}

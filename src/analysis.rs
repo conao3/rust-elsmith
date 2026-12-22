@@ -1192,8 +1192,7 @@ impl<'a> Walker<'a> {
             | "iter-defun"
             | "define-compiler-macro" => {
                 if let Some(name) = arg(0) {
-                    if head.contains("macro")
-                        && head != "define-compiler-macro"
+                    if macro_definition(&head)
                         && let Some((macro_name, ..)) = self.symbol(name)
                     {
                         self.macros.insert(macro_name);
@@ -2320,6 +2319,32 @@ impl<'a> Walker<'a> {
         self.keyword_args(rest.get(3..).unwrap_or_default());
     }
 
+    fn register_top_level_macros(&mut self, forms: &[Form]) {
+        for form in forms {
+            let Some(head) = self.head(form) else {
+                continue;
+            };
+            let rest = form
+                .items()
+                .and_then(|items| items.get(1..))
+                .unwrap_or_default();
+            if macro_definition(&head) {
+                if let Some(name) = rest.first()
+                    && let Some((macro_name, ..)) = self.symbol(name)
+                {
+                    self.macros.insert(macro_name);
+                }
+            } else if matches!(
+                head.as_str(),
+                "progn" | "eval-when-compile" | "eval-and-compile" | "with-no-warnings"
+            ) {
+                self.register_top_level_macros(rest);
+            } else if head == "cl-eval-when" {
+                self.register_top_level_macros(rest.get(1..).unwrap_or_default());
+            }
+        }
+    }
+
     fn top_level(&mut self, form: &Form) {
         self.chain.clear();
         self.certain = true;
@@ -2337,8 +2362,10 @@ enum ArgList {
 pub fn analyze(text: &str, tree: &Tree) -> Analysis {
     let lexical = elisp_header::lexical_cookie(text).cookie == Cookie::Lexical;
     let mut walker = Walker::new(text, lexical, shorthands(text));
-    for form in forms(tree) {
-        walker.top_level(&form);
+    let top = forms(tree);
+    walker.register_top_level_macros(&top);
+    for form in &top {
+        walker.top_level(form);
     }
     walker.out.shorthands = walker.shorthands;
     walker.out
@@ -2438,8 +2465,10 @@ pub(crate) fn can_rename_local_at(
     let lexical = analysis.lexical;
     let mut walker = Walker::new(text, lexical, analysis.shorthands.clone());
     walker.sites = Some((binder.name.clone(), new_name.to_owned(), Vec::new()));
-    for form in forms(tree) {
-        walker.top_level(&form);
+    let top = forms(tree);
+    walker.register_top_level_macros(&top);
+    for form in &top {
+        walker.top_level(form);
     }
     let (_, _, sites) = walker.sites.take().expect("sites were collected");
     let globals: Vec<String> = [new_name, binder.name.as_str()]

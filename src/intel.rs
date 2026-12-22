@@ -799,6 +799,49 @@ impl<'a> World<'a> {
         }
     }
 
+    pub(crate) fn is_special_variable(
+        &self,
+        here: View<'_>,
+        name: &str,
+        open_views: &[View<'a>],
+        open_paths: &HashSet<PathBuf>,
+        libraries: &mut Option<Vec<Arc<LibrarySummary>>>,
+    ) -> bool {
+        if self
+            .catalog
+            .and_then(|catalog| catalog.variable(name))
+            .is_some_and(|variable| variable.special)
+            || open_views.iter().any(|view| {
+                view.analysis
+                    .definitions
+                    .iter()
+                    .any(|def| def.space == Space::Value && def.name == name)
+            })
+            || self
+                .closed_files_defining(name, open_paths)
+                .iter()
+                .any(|file| {
+                    file.definitions
+                        .iter()
+                        .any(|def| def.space == Space::Value && def.name == name)
+                })
+        {
+            return true;
+        }
+        let Some(catalog) = self.catalog else {
+            return false;
+        };
+        let loaded = libraries.get_or_insert_with(|| {
+            catalog.required_libraries(&here.analysis.referenced_libraries())
+        });
+        loaded.iter().any(|library| {
+            library
+                .definitions
+                .iter()
+                .any(|def| def.space == Space::Value && def.name == name)
+        })
+    }
+
     pub(crate) fn diagnostic_symbol<'s>(
         &'s self,
         here: View<'a>,
@@ -1986,6 +2029,18 @@ impl<'a> World<'a> {
     }
 
     pub(crate) fn require_edit(&self, view: View, feature: &str) -> Option<Value> {
+        if feature.is_empty()
+            || !feature
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+'))
+        {
+            return None;
+        }
+        let newline = if view.text.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
         let lines = self.lines(view.text);
         let top = forms(view.tree);
         let is_require = |form: &Form| {
@@ -1994,11 +2049,17 @@ impl<'a> World<'a> {
                 .is_some_and(|head| atom_text(head, view.text) == "require")
         };
         let (offset, text) = if let Some(last) = top.iter().rev().find(|form| is_require(form)) {
-            (last.range().1, format!("\n(require '{feature})"))
+            (last.range().1, format!("{newline}(require '{feature})"))
         } else if let Some(first) = top.first() {
-            (first.range().0, format!("(require '{feature})\n\n"))
+            (
+                first.range().0,
+                format!("(require '{feature}){newline}{newline}"),
+            )
         } else {
-            (view.text.len(), format!("\n(require '{feature})\n"))
+            (
+                view.text.len(),
+                format!("{newline}(require '{feature}){newline}"),
+            )
         };
         Some(json!({"range": lines.range(offset, offset), "newText": text}))
     }
@@ -2040,6 +2101,7 @@ impl<'a> World<'a> {
         item["detail"] = json!(info.usage.clone().unwrap_or_else(|| info.role.clone()));
         item["documentation"] = markup(markdown, self.render(&info, &name, markdown));
         if additional_edits
+            && view.tree.errors() == 0
             && info.source == "workspace"
             && let Some(feature) = &info.feature
             && !workspace::requires(view.analysis).any(|required| required == feature)
@@ -2048,9 +2110,14 @@ impl<'a> World<'a> {
                 .definitions
                 .iter()
                 .any(|definition| definition.space == Space::Feature && &definition.name == feature)
-            && let Some(edit) = self.require_edit(view, feature)
         {
-            item["additionalTextEdits"] = json!([edit]);
+            let open_views = self.open_views();
+            let open_paths = self.open_paths();
+            if self.unique_feature(view, &name, space, feature, &open_views, &open_paths)
+                && let Some(edit) = self.require_edit(view, feature)
+            {
+                item["additionalTextEdits"] = json!([edit]);
+            }
         }
         item
     }
