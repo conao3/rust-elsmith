@@ -187,16 +187,22 @@ fn tokens(text: &str) -> Vec<(usize, usize)> {
         }
         let start = at;
         let mut depth = 0i32;
+        let mut in_string = false;
         while at < bytes.len() {
             match bytes[at] {
-                b'(' | b'[' => depth += 1,
-                b')' | b']' => {
+                b'\\' => {
+                    at = (at + 2).min(bytes.len());
+                    continue;
+                }
+                b'"' => in_string = !in_string,
+                b'(' | b'[' if !in_string => depth += 1,
+                b')' | b']' if !in_string => {
                     depth -= 1;
                     if depth < 0 {
                         break;
                     }
                 }
-                byte if byte.is_ascii_whitespace() && depth == 0 => break,
+                byte if !in_string && byte.is_ascii_whitespace() && depth == 0 => break,
                 _ => {}
             }
             at += 1;
@@ -356,5 +362,22 @@ mod tests {
             Some(2)
         );
         assert_eq!(active_parameter(&keys, &[None, kw(":nope")], None), None);
+    }
+
+    #[test]
+    fn tokens_ignore_delimiters_and_spaces_in_strings_and_char_literals() {
+        let with_strings =
+            parse_usage("(fmt A &optional (PREFIX \" (\") (SUFFIX \") \") B)").unwrap();
+        assert_eq!(with_strings.parameters.len(), 4);
+        assert_eq!(with_strings.parameters[1].label, "(PREFIX \" (\")");
+        assert_eq!(with_strings.parameters[2].label, "(SUFFIX \") \")");
+        assert_eq!(with_strings.parameters[3].label, "B");
+
+        let with_chars =
+            parse_usage("(pair S &optional (OPEN ?\\() (CLOSE ?\\)) (SEP ?\\ ))").unwrap();
+        assert_eq!(with_chars.parameters.len(), 4);
+        assert_eq!(with_chars.parameters[1].label, "(OPEN ?\\()");
+        assert_eq!(with_chars.parameters[2].label, "(CLOSE ?\\))");
+        assert_eq!(with_chars.parameters[3].label, "(SEP ?\\ )");
     }
 }

@@ -133,7 +133,7 @@ fn header_edit(text: &str, lines: &Lines<'_>, value: &str) -> Value {
         .split(['\r', '\n'])
         .next()
         .unwrap_or_default();
-    if first_line.trim_start().starts_with(';') {
+    if first_line.starts_with(';') {
         if let Some((first, after)) = first_line.split_once("-*-")
             && let Some((cookie, _)) = after.split_once("-*-")
         {
@@ -148,7 +148,7 @@ fn header_edit(text: &str, lines: &Lines<'_>, value: &str) -> Value {
             };
             return json!({"range": lines.range(start, start + after.find("-*-").unwrap_or_default()), "newText": new_text});
         }
-        if first_line.trim_start().starts_with(";;;") && first_line.contains(" --- ") {
+        if first_line.starts_with(";;;") && first_line.contains(" --- ") {
             let end = offset + first_line.trim_end().len();
             return json!({"range": lines.range(end, end), "newText": format!(" -*- lexical-binding: {value}; -*-")});
         }
@@ -449,4 +449,29 @@ fn arity(usage: &str) -> Option<(usize, Option<usize>)> {
         }
     }
     Some((minimum, maximum))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elisp_header::{Cookie, lexical_cookie};
+    use crate::position::Encoding;
+
+    #[test]
+    fn header_edit_inserts_column_zero_header_before_indented_comments() {
+        for sample in [
+            " ;; -*- mode: emacs-lisp -*-\n(defun demo () 1)\n",
+            " ;;; demo.el --- Summary\n(defun demo () 1)\n",
+        ] {
+            assert_eq!(lexical_cookie(sample).cookie, Cookie::Unspecified);
+            let lines = Lines::new(sample, Encoding::Utf16);
+            let edit = header_edit(sample, &lines, "t");
+            assert_eq!(
+                edit["range"],
+                json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}})
+            );
+            let updated = format!("{}{sample}", edit["newText"].as_str().unwrap());
+            assert_eq!(lexical_cookie(&updated).cookie, Cookie::Lexical);
+        }
+    }
 }

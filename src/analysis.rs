@@ -225,6 +225,7 @@ pub struct Binder {
     pub space: Space,
     pub start: usize,
     pub end: usize,
+    pub scope: (usize, usize),
     pub dynamic: bool,
 }
 
@@ -390,6 +391,7 @@ struct Walker<'a> {
     macros: HashSet<String>,
     certain: bool,
     range: (usize, usize),
+    scope_range: (usize, usize),
     out: Analysis,
     sites: Option<(String, String, Vec<Site>)>,
 }
@@ -417,6 +419,7 @@ impl<'a> Walker<'a> {
             macros: HashSet::new(),
             certain: true,
             range: (0, 0),
+            scope_range: (0, text.len()),
             out: Analysis {
                 lexical,
                 ..Analysis::default()
@@ -545,12 +548,26 @@ impl<'a> Walker<'a> {
         );
         self.record_site(space, &name);
         let dynamic = matches!(resolution, Resolution::Dynamic { .. });
+        let raw_end = self.scope_range.1;
+        let closed_end = if raw_end > 0
+            && self
+                .text
+                .get(..raw_end)
+                .is_some_and(|slice| slice.ends_with([')', ']']))
+        {
+            raw_end - 1
+        } else {
+            raw_end
+        };
+        let scope_start = self.scope_range.0.max(end);
+        let scope_end = closed_end.max(scope_start);
         self.out.binders.push(Binder {
             id,
             name: name.clone(),
             space,
             start,
             end,
+            scope: (scope_start, scope_end),
             dynamic,
         });
         self.out.occurrences.push(Occurrence {
@@ -643,18 +660,24 @@ impl<'a> Walker<'a> {
         });
     }
 
-    fn scoped(&mut self, run: impl FnOnce(&mut Self)) {
+    fn scoped_in(&mut self, scope: (usize, usize), run: impl FnOnce(&mut Self)) {
+        let saved = std::mem::replace(&mut self.scope_range, scope);
         let depth = self.chain.len();
         run(self);
         self.chain.truncate(depth);
+        self.scope_range = saved;
+    }
+
+    fn scoped(&mut self, run: impl FnOnce(&mut Self)) {
+        self.scoped_in(self.range, run);
     }
 
     fn body(&mut self, forms: &[Form]) {
-        self.scoped(|walker| {
-            for form in forms {
-                walker.eval(form);
-            }
-        });
+        let depth = self.chain.len();
+        for form in forms {
+            self.eval(form);
+        }
+        self.chain.truncate(depth);
     }
 
     fn quoted(&mut self, form: &Form) {
@@ -871,9 +894,17 @@ impl<'a> Walker<'a> {
     }
 
     fn lambda_with(&mut self, items: &[Form], at: usize, kind: ArgList) {
-        self.scoped(|walker| {
-            if let Some(Form::List { items: args, .. }) = items.get(at) {
+        self.lambda_in(items, at, kind, self.range);
+    }
+
+    fn lambda_in(&mut self, items: &[Form], at: usize, kind: ArgList, scope: (usize, usize)) {
+        let body_start = items.get(at).map_or(scope.0, |args| args.range().1);
+        self.scoped_in((body_start, scope.1), |walker| {
+            if let Some(arg_form @ Form::List { items: args, .. }) = items.get(at) {
+                let saved_start = walker.scope_range.0;
+                walker.scope_range.0 = arg_form.range().0;
                 walker.args(args, kind);
+                walker.scope_range.0 = saved_start;
             }
             walker.body(items.get(at + 1..).unwrap_or_default());
         });
@@ -896,7 +927,10 @@ impl<'a> Walker<'a> {
                     }
                     if let Some(var) = pair.first() {
                         if sequential {
+                            let saved = self.scope_range.0;
+                            self.scope_range.0 = saved.max(binding.range().1);
                             self.bind(var, space);
+                            self.scope_range.0 = saved;
                         } else {
                             pending.push(var);
                         }
@@ -985,7 +1019,12 @@ impl<'a> Walker<'a> {
             "lambda" => self.lambda(items, 1),
             "declare" => {}
             "let" | "let*" => {
-                self.scoped(|walker| {
+                let scope_start = if head == "let*" {
+                    self.range.0
+                } else {
+                    arg(0).map_or(self.range.0, |bindings| bindings.range().1)
+                };
+                self.scoped_in((scope_start, self.range.1), |walker| {
                     walker.bindings(arg(0), head == "let*", Space::Value);
                     walker.body(rest.get(1..).unwrap_or_default());
                 });
@@ -1016,7 +1055,13 @@ impl<'a> Walker<'a> {
                 if let Some(body) = arg(1) {
                     self.eval(body);
                 }
-                self.scoped(|walker| {
+                let handlers_start = rest
+                    .get(2)
+                    .map(|handler| handler.range().0)
+                    .or_else(|| arg(1).map(|body| body.range().1.saturating_add(1)))
+                    .unwrap_or(self.range.1)
+                    .min(self.range.1);
+                self.scoped_in((handlers_start, self.range.1), |walker| {
                     if let Some(var) = arg(0) {
                         walker.bind(var, Space::Value);
                     }
@@ -1065,7 +1110,7 @@ impl<'a> Walker<'a> {
                             if parts.len() == 2 {
                                 walker.eval(&parts[1]);
                             } else {
-                                walker.lambda_with(parts, 1, ArgList::Cl);
+                                walker.lambda_in(parts, 1, ArgList::Cl, def.range());
                             }
                             if head == "cl-flet*" {
                                 bind(walker, def);
@@ -1518,7 +1563,7 @@ impl<'a> Walker<'a> {
                     let Some(parts) = clause.items() else {
                         continue;
                     };
-                    self.scoped(|walker| {
+                    self.scoped_in(clause.range(), |walker| {
                         if let Some(pattern) = parts.first() {
                             walker.pattern(pattern);
                         }
@@ -2348,6 +2393,7 @@ impl<'a> Walker<'a> {
     fn top_level(&mut self, form: &Form) {
         self.chain.clear();
         self.certain = true;
+        self.scope_range = form.range();
         self.eval(form);
     }
 }

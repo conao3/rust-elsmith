@@ -162,13 +162,19 @@ pub fn roles(text: &str, analysis: &Analysis, env: &dyn Environment) -> Vec<Toke
     }
     let complete = env.knows_everything();
     for &(start, end) in &analysis.heads {
-        let name = text[start..end].to_owned();
+        let Some((resolved, _)) =
+            crate::analysis::symbol_name(&text[start..end], &analysis.shorthands)
+        else {
+            continue;
+        };
         let role = match tokens.get(&start) {
             Some(token) if token.binder.is_some() => continue,
             Some(token) => head_role(&token.name, kind_of(analysis, env, &token.name), complete),
-            None => head_role(&name, kind_of(analysis, env, &name), complete),
+            None => head_role(&resolved, kind_of(analysis, env, &resolved), complete),
         };
-        let name = tokens.get(&start).map_or(name, |token| token.name.clone());
+        let name = tokens
+            .get(&start)
+            .map_or(resolved, |token| token.name.clone());
         tokens.insert(
             start,
             Token {

@@ -45,50 +45,83 @@ fn atom<'a>(form: &Form, text: &'a str) -> Option<&'a str> {
     }
 }
 
+fn symbol_atom(form: &Form, text: &str, shorthands: &[(String, String)]) -> Option<String> {
+    let Form::Atom {
+        kind: Kind::Symbol,
+        start,
+        end,
+    } = *form
+    else {
+        return None;
+    };
+    crate::analysis::symbol_name(&text[start..end], shorthands).map(|(name, _)| name)
+}
+
 pub(crate) fn extract_indentation_specs(text: &str, tree: &Tree) -> Vec<(String, Indent)> {
     let mut specs = HashMap::new();
-    indentation_specs_from(text, tree, &mut specs);
+    let shorthands = crate::analysis::shorthands(text);
+    indentation_specs_from(text, tree, &shorthands, &mut specs);
     specs.into_iter().collect()
 }
 
-fn indentation_specs_from(text: &str, tree: &Tree, specs: &mut HashMap<String, Indent>) {
+fn indentation_specs_from(
+    text: &str,
+    tree: &Tree,
+    shorthands: &[(String, String)],
+    specs: &mut HashMap<String, Indent>,
+) {
     for form in forms(tree) {
         let Some(items) = form.items() else { continue };
-        let Some(head) = items.first().and_then(|head| atom(head, text)) else {
+        let Some(head) = items
+            .first()
+            .and_then(|head| symbol_atom(head, text, shorthands))
+        else {
             continue;
         };
-        match (head, items) {
+        match (head.as_str(), items) {
             ("put" | "function-put", [_, name, property, value]) => {
-                let Some(name) = name.quoted().and_then(|name| atom(name, text)) else {
-                    continue;
-                };
-                let Some("lisp-indent-function" | "lisp-indent-hook") =
-                    property.quoted().and_then(|property| atom(property, text))
+                let Some(name) = name
+                    .quoted()
+                    .and_then(|name| symbol_atom(name, text, shorthands))
                 else {
                     continue;
                 };
+                let Some(prop) = property
+                    .quoted()
+                    .and_then(|property| symbol_atom(property, text, shorthands))
+                else {
+                    continue;
+                };
+                if !matches!(prop.as_str(), "lisp-indent-function" | "lisp-indent-hook") {
+                    continue;
+                }
                 let spec =
                     atom(value.quoted().unwrap_or(value), text).map_or(Indent::Dynamic, parse_spec);
-                specs.insert(name.to_owned(), spec);
+                specs.insert(name, spec);
             }
             (
                 "defun" | "defmacro" | "defsubst" | "cl-defun" | "cl-defmacro" | "cl-defsubst"
                 | "define-inline",
                 [_, name, _, body @ ..],
             ) => {
-                let Some(name) = atom(name, text) else {
+                let Some(name) = symbol_atom(name, text, shorthands) else {
                     continue;
                 };
                 for declaration in body.iter().filter_map(Form::items) {
-                    if declaration.first().and_then(|head| atom(head, text)) != Some("declare") {
+                    if declaration
+                        .first()
+                        .and_then(|head| symbol_atom(head, text, shorthands))
+                        .as_deref()
+                        != Some("declare")
+                    {
                         continue;
                     }
                     for option in declaration[1..].iter().filter_map(Form::items) {
                         if let [key, spec] = option
-                            && atom(key, text) == Some("indent")
+                            && symbol_atom(key, text, shorthands).as_deref() == Some("indent")
                         {
                             let spec = atom(spec, text).map_or(Indent::Dynamic, parse_spec);
-                            specs.insert(name.to_owned(), spec);
+                            specs.insert(name.clone(), spec);
                         }
                     }
                 }
@@ -151,7 +184,12 @@ impl Layout {
         let mut specs = HashMap::new();
         for other in world.open_views() {
             if other.uri != view.uri {
-                indentation_specs_from(other.text, other.tree, &mut specs);
+                indentation_specs_from(
+                    other.text,
+                    other.tree,
+                    &other.analysis.shorthands,
+                    &mut specs,
+                );
             }
         }
         for file in world.closed_files() {
@@ -161,7 +199,7 @@ impl Layout {
                 }
             }
         }
-        indentation_specs_from(view.text, view.tree, &mut specs);
+        indentation_specs_from(view.text, view.tree, &view.analysis.shorthands, &mut specs);
         let mut layout = Self {
             frames: Vec::new(),
             protected: Vec::new(),
@@ -170,7 +208,14 @@ impl Layout {
             if has_unclosed_string(node) {
                 layout.protected.push((start, start + node.len));
             } else {
-                layout.walk(view.text, node, start, &specs, Context::Expression);
+                layout.walk(
+                    view.text,
+                    &view.analysis.shorthands,
+                    node,
+                    start,
+                    &specs,
+                    Context::Expression,
+                );
             }
         }
         layout
@@ -179,6 +224,7 @@ impl Layout {
     fn walk(
         &mut self,
         text: &str,
+        shorthands: &[(String, String)],
         node: &Node,
         start: usize,
         specs: &HashMap<String, Indent>,
@@ -214,7 +260,10 @@ impl Layout {
             let head = entries
                 .first()
                 .filter(|(child, _)| child.kind == Kind::Symbol)
-                .map(|(child, at)| &text[*at..*at + child.len]);
+                .and_then(|(child, at)| {
+                    crate::analysis::symbol_name(&text[*at..*at + child.len], shorthands)
+                        .map(|(name, _)| name)
+                });
             let regular_list = node
                 .children
                 .first()
@@ -222,7 +271,8 @@ impl Layout {
             let spec = if context == Context::LocalDefinition {
                 Some(Indent::Defun)
             } else if regular_list {
-                head.and_then(|head| specs.get(head).or_else(|| STANDARD.get(head)))
+                head.as_deref()
+                    .and_then(|head| specs.get(head).or_else(|| STANDARD.get(head)))
                     .copied()
             } else {
                 None
@@ -232,7 +282,7 @@ impl Layout {
                 return;
             }
             if matches!(
-                head,
+                head.as_deref(),
                 Some("cl-flet" | "cl-flet*" | "cl-labels" | "cl-macrolet")
             ) {
                 local_definitions = entries.get(1).map(|(_, offset)| *offset);
@@ -259,7 +309,7 @@ impl Layout {
             } else {
                 Context::Expression
             };
-            self.walk(text, child, offset, specs, context);
+            self.walk(text, shorthands, child, offset, specs, context);
         }
     }
 }

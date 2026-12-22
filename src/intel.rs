@@ -559,13 +559,19 @@ impl<'a> World<'a> {
             .heads
             .iter()
             .find(|(start, end)| *start <= offset && offset <= *end)
-            .map(|&(start, end)| Target {
-                start,
-                end,
-                name: view.text[start..end].to_owned(),
-                space: Space::Function,
-                role: Role::Reference,
-                binder: None,
+            .and_then(|&(start, end)| {
+                let (name, _) = crate::analysis::symbol_name(
+                    &view.text[start..end],
+                    &view.analysis.shorthands,
+                )?;
+                Some(Target {
+                    start,
+                    end,
+                    name,
+                    space: Space::Function,
+                    role: Role::Reference,
+                    binder: None,
+                })
             })
     }
 
@@ -1333,16 +1339,16 @@ impl<'a> World<'a> {
             return None;
         }
         let (start, end) = head.range();
-        Some(
-            view.analysis
-                .occurrences
-                .iter()
-                .find(|occurrence| occurrence.start == start)
-                .map_or_else(
-                    || view.text[start..end].to_owned(),
-                    |occurrence| occurrence.name.clone(),
-                ),
-        )
+        if let Some(occurrence) = view
+            .analysis
+            .occurrences
+            .iter()
+            .find(|occurrence| occurrence.start == start)
+        {
+            return Some(occurrence.name.clone());
+        }
+        crate::analysis::symbol_name(&view.text[start..end], &view.analysis.shorthands)
+            .map(|(name, _)| name)
     }
 
     fn keyword(view: View, form: &Form) -> Option<String> {
@@ -1533,13 +1539,13 @@ impl<'a> World<'a> {
             let mut rest_labelled = false;
             for item in &items[1..] {
                 let keyword = Self::keyword(view, item);
-                let index = signature::active_parameter(&signature, &args, None);
-                args.push(keyword.clone());
+                let index = signature::active_parameter(&signature, &args, keyword.clone());
+                args.push(keyword);
                 let Some(index) = index else { break };
-                if keyword.is_some() {
+                let parameter = &signature.parameters[index];
+                if matches!(parameter.param, signature::Param::Key { .. }) {
                     continue;
                 }
-                let parameter = &signature.parameters[index];
                 if matches!(parameter.param, signature::Param::Rest) {
                     if rest_labelled {
                         continue;
@@ -1708,19 +1714,11 @@ impl<'a> World<'a> {
     }
 
     fn visible_binders(view: View, offset: usize) -> Vec<(String, Space)> {
-        let all = forms(view.tree);
-        let Some(top) = all
-            .iter()
-            .find(|form| form.range().0 <= offset && offset <= form.range().1)
-        else {
-            return Vec::new();
-        };
-        let (start, _) = top.range();
         let mut seen = HashSet::new();
         view.analysis
             .binders
             .iter()
-            .filter(|binder| binder.start >= start && binder.end <= offset)
+            .filter(|binder| binder.scope.0 <= offset && offset <= binder.scope.1)
             .rev()
             .filter(|binder| seen.insert((binder.name.clone(), binder.space)))
             .map(|binder| (binder.name.clone(), binder.space))
@@ -2211,5 +2209,93 @@ mod tests {
             usage_from_arglist("demo", &items[2], text).unwrap(),
             "(demo A &optional B &key (TEST #'eq))"
         );
+    }
+
+    #[test]
+    fn visible_binders_respect_closed_let_and_condition_case_protected_body() {
+        let text = ";;; -*- lexical-binding: t -*-\n\
+                    (defun demo ()\n\
+                      (let ((dead-var 1)) dead-var)\n\
+                      (condition-case err-var\n\
+                          (progn )\n\
+                        (error err-var)))\n";
+        let tree = Tree::parse_str(text);
+        let analysis = crate::analysis::analyze(text, &tree);
+        let view = View {
+            uri: "file:///demo.el",
+            text,
+            tree: &tree,
+            analysis: &analysis,
+        };
+        let inside_let = text.find("dead-var)").unwrap();
+        let after_let = text.find("(condition-case").unwrap();
+        let protected_body = text.find("(progn ").unwrap() + "(progn ".len();
+        let handler_body = text.rfind("err-var").unwrap();
+
+        assert!(
+            World::visible_binders(view, inside_let)
+                .iter()
+                .any(|(name, _)| name == "dead-var")
+        );
+        assert!(
+            World::visible_binders(view, after_let)
+                .iter()
+                .all(|(name, _)| name != "dead-var")
+        );
+        assert!(
+            World::visible_binders(view, protected_body)
+                .iter()
+                .all(|(name, _)| name != "err-var")
+        );
+        assert!(
+            World::visible_binders(view, handler_body)
+                .iter()
+                .any(|(name, _)| name == "err-var")
+        );
+    }
+
+    #[test]
+    fn positional_keyword_literals_receive_inlay_hints_and_shorthand_heads_resolve() {
+        let text = ";;; -*- lexical-binding: t -*-\n\
+                    (defun my-plist-get (plist prop) (list plist prop))\n\
+                    (cl-defun my-key-fn (x &key mode) (list x mode))\n\
+                    (defun d-caller (xs)\n\
+                      (d-plist-get xs :target)\n\
+                      (my-key-fn xs :mode :fast))\n\
+                    ;; Local Variables:\n\
+                    ;; read-symbol-shorthands: ((\"d-\" . \"my-\"))\n\
+                    ;; End:\n";
+        let mut docs = crate::document::Documents::default();
+        let uri = "file:///demo.el";
+        docs.open(json!({
+            "textDocument": {"uri": uri, "languageId": "emacs-lisp", "version": 1, "text": text}
+        }));
+        let world = World {
+            documents: &docs,
+            workspace: None,
+            catalog: None,
+            cache: None,
+            encoding: Encoding::Utf16,
+            client: &Value::Null,
+        };
+        let hints = world.inlay_hints(uri, (0, text.len()));
+        let labels: Vec<&str> = hints
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|hint| hint["label"].as_str())
+            .collect();
+        assert_eq!(labels, vec!["plist:", "prop:", "x:"]);
+
+        let def_pos = world
+            .lines(text)
+            .point(text.find("d-plist-get").unwrap() + 2);
+        let target = World::target(
+            world.view(uri).unwrap(),
+            text.find("d-plist-get").unwrap() + 2,
+        )
+        .unwrap();
+        assert_eq!(target.name, "my-plist-get");
+        let _ = def_pos;
     }
 }
