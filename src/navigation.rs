@@ -83,7 +83,7 @@ fn definitions_for<'a>(
     })
 }
 
-pub fn definition(
+pub(crate) fn definition(
     uri: &str,
     lines: &Lines,
     analysis: &Analysis,
@@ -115,7 +115,7 @@ pub fn definition(
     )
 }
 
-pub fn references(
+pub(crate) fn references(
     uri: &str,
     lines: &Lines,
     analysis: &Analysis,
@@ -140,7 +140,7 @@ pub fn references(
     )
 }
 
-pub fn highlight(lines: &Lines, analysis: &Analysis, position: Position) -> Value {
+pub(crate) fn highlight(lines: &Lines, analysis: &Analysis, position: Position) -> Value {
     let Some(occurrence) = target(analysis, lines, position) else {
         return json!([]);
     };
@@ -205,7 +205,7 @@ impl Item {
     }
 }
 
-pub fn symbol_kind_of(
+pub(crate) fn symbol_kind_of(
     name: &str,
     space: Space,
     kind: &str,
@@ -227,7 +227,7 @@ pub fn symbol_kind_of(
     }
 }
 
-pub fn symbol_kind(definition: &Definition) -> u32 {
+pub(crate) fn symbol_kind(definition: &Definition) -> u32 {
     symbol_kind_of(
         &definition.name,
         definition.space,
@@ -284,7 +284,7 @@ fn sections<'a>(tree: &Tree, text: &'a str) -> Vec<Section<'a>> {
     sections
 }
 
-pub fn document_symbols(tree: &Tree, lines: &Lines, analysis: &Analysis) -> Value {
+pub(crate) fn document_symbols(tree: &Tree, lines: &Lines, analysis: &Analysis) -> Value {
     let mut items: Vec<Item> = sections(tree, lines.text)
         .into_iter()
         .map(|section| Item {
@@ -385,7 +385,7 @@ fn collect_folds(
     }
 }
 
-pub fn folding_ranges(tree: &Tree, lines: &Lines) -> Value {
+pub(crate) fn folding_ranges(tree: &Tree, lines: &Lines) -> Value {
     let mut folds = Vec::new();
     let mut comments = Vec::new();
     collect_folds(&tree.root, 0, lines, &mut folds, &mut comments);
@@ -445,7 +445,11 @@ fn enclosing(node: &Node, offset: usize, target: usize, out: &mut Vec<(usize, us
     enclosing(child, start, target, out);
 }
 
-pub fn selection_ranges(tree: &Tree, lines: &Lines, positions: &[Position]) -> Option<Value> {
+pub(crate) fn selection_ranges(
+    tree: &Tree,
+    lines: &Lines,
+    positions: &[Position],
+) -> Option<Value> {
     let mut results = Vec::new();
     for position in positions {
         let offset = lines.offset(*position)?;

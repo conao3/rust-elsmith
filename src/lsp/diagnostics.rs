@@ -191,13 +191,14 @@ impl Server<'_> {
     pub(super) fn dependencies_changed(&mut self) {
         self.diagnostics.dependency += 1;
         self.invalidate_diagnostics();
+        self.refresh_diagnostics();
     }
 
     pub(super) fn diagnostic_config_changed(&mut self) {
         self.diagnostics.config += 1;
-        self.reload_environment = true;
         self.check_trust(true);
         self.invalidate_diagnostics();
+        self.refresh_diagnostics();
     }
 
     fn invalidate_diagnostics(&mut self) {
@@ -301,8 +302,10 @@ impl Server<'_> {
         self.has_capability("/textDocument/publishDiagnostics/versionSupport")
     }
 
-    fn refresh_diagnostics(&mut self) {
-        if !self.pull_diagnostics() || !self.has_capability("/workspace/diagnostics/refreshSupport")
+    pub(super) fn refresh_diagnostics(&mut self) {
+        if !super::request_allowed(self.phase)
+            || !self.pull_diagnostics()
+            || !self.has_capability("/workspace/diagnostics/refreshSupport")
         {
             return;
         }

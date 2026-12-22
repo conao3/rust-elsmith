@@ -988,3 +988,116 @@ fn required_libraries_bind_minor_mode_keymaps_and_loaded_autoloads() {
         "{report:?}"
     );
 }
+
+#[test]
+fn reload_preserves_diagnostics_without_flicker_and_refreshes_closed_files() {
+    let Some(emacs) = emacs() else {
+        return;
+    };
+    let mut wire = Session::start(
+        json!({
+            "workspace": {"diagnostics": {"refreshSupport": true}},
+            "textDocument": {"diagnostic": {}}
+        }),
+        false,
+        Some(&emacs),
+    );
+    let mut seen = 0usize;
+    fn ack_refresh(wire: &mut Session, seen: &mut usize) {
+        let refresh = if let Some(pos) = wire.messages[*seen..]
+            .iter()
+            .position(|message| message["method"] == "workspace/diagnostic/refresh")
+        {
+            *seen += pos + 1;
+            wire.messages[*seen - 1].clone()
+        } else {
+            let found = wire.wait(|message| message["method"] == "workspace/diagnostic/refresh");
+            *seen = wire.messages.len();
+            found
+        };
+        wire.send(json!({"jsonrpc": "2.0", "id": refresh["id"], "result": null}));
+    }
+
+    // Initial background loader completion notifies pull clients even with zero open buffers.
+    ack_refresh(&mut wire, &mut seen);
+
+    let dependency = wire.file("els-lib.el");
+    let closed = wire.file("closed.el");
+    let file = wire.file("sample.el");
+    fs::write(
+        &dependency,
+        format!("{HEADER}(defun els-lib-hello () 0)\n(provide 'els-lib)\n"),
+    )
+    .unwrap();
+    fs::write(&closed, format!("{HEADER}(els-closed-unknown)\n")).unwrap();
+    let text = format!("{HEADER}(els-lib-hello)\n(let ((unused 1)) nil)\n");
+    fs::write(&file, &text).unwrap();
+    wire.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({
+            "changes": [
+                {"uri": uri(&dependency), "type": 1},
+                {"uri": uri(&closed), "type": 1}
+            ]
+        }),
+    );
+    ack_refresh(&mut wire, &mut seen);
+
+    wire.open(&file, 1, &text);
+    ack_refresh(&mut wire, &mut seen);
+    wire.call(
+        "textDocument/hover",
+        json!({
+            "textDocument": {"uri": uri(&file)},
+            "position": {"line": 1, "character": 2}
+        }),
+    );
+    // Acknowledge any queued refresh before testing configuration changes.
+    while let Some(pos) = wire.messages[seen..]
+        .iter()
+        .position(|m| m["method"] == "workspace/diagnostic/refresh")
+    {
+        seen += pos + 1;
+        let id = wire.messages[seen - 1]["id"].clone();
+        wire.send(json!({"jsonrpc": "2.0", "id": id, "result": null}));
+    }
+
+    let initial = wire.pull(&file, None);
+    let initial_items = items(&initial["items"]);
+    code(initial_items, "missing-require");
+    code(initial_items, "unused-local");
+
+    // didChangeConfiguration without trust change must not drop workspace/catalog diagnostics.
+    wire.notify(
+        "workspace/didChangeConfiguration",
+        json!({"settings": {"diagnostics": {"disabled": ["unused-local"]}}}),
+    );
+    let after_cfg = wire.pull(&file, None);
+    let after_cfg_items = items(&after_cfg["items"]);
+    code(after_cfg_items, "missing-require");
+    assert!(
+        after_cfg_items
+            .iter()
+            .all(|item| item["code"] != "unused-local"),
+        "{after_cfg_items:?}"
+    );
+    ack_refresh(&mut wire, &mut seen);
+
+    // Updating a closed file on disk must emit workspace/diagnostic/refresh even when open buffer findings are unchanged.
+    fs::write(&closed, format!("{HEADER}(defun els-closed-ok () 0)\n")).unwrap();
+    wire.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": uri(&closed), "type": 2}]}),
+    );
+    ack_refresh(&mut wire, &mut seen);
+
+    // Reloading via elsmith.toml must keep previous catalog/workspace active without dropping missing-require.
+    fs::write(wire.file("elsmith.toml"), "[diagnostics]\ndisabled = []\n").unwrap();
+    wire.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": uri(&wire.file("elsmith.toml")), "type": 1}]}),
+    );
+    let during_reload = wire.pull(&file, None);
+    code(items(&during_reload["items"]), "missing-require");
+    ack_refresh(&mut wire, &mut seen);
+}

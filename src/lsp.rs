@@ -33,14 +33,34 @@ pub struct Options {
 
 enum Loader<T> {
     Idle,
-    Running(JoinHandle<(T, Vec<String>)>),
+    Running {
+        handle: JoinHandle<(T, Vec<String>)>,
+        previous: Option<T>,
+    },
     Ready(T),
 }
 
 impl<T> Loader<T> {
-    fn finish(&mut self, log: &mut dyn Write) {
-        if let Loader::Running(_) = self {
-            let Loader::Running(handle) = std::mem::replace(self, Loader::Idle) else {
+    fn spawn(&mut self, handle: JoinHandle<(T, Vec<String>)>) {
+        let previous = match std::mem::replace(self, Loader::Idle) {
+            Loader::Ready(value) => Some(value),
+            Loader::Running { previous, .. } => previous,
+            Loader::Idle => None,
+        };
+        *self = Loader::Running { handle, previous };
+    }
+
+    fn is_ready(&self) -> bool {
+        matches!(self, Loader::Ready(_))
+    }
+
+    fn is_finished(&self) -> bool {
+        matches!(self, Loader::Running { handle, .. } if handle.is_finished())
+    }
+
+    fn finish(&mut self, log: &mut dyn Write) -> bool {
+        if matches!(self, Loader::Running { .. }) {
+            let Loader::Running { handle, previous } = std::mem::replace(self, Loader::Idle) else {
                 unreachable!("the loader is running");
             };
             match handle.join() {
@@ -49,17 +69,26 @@ impl<T> Loader<T> {
                         let _ = writeln!(log, "{message}");
                     }
                     *self = Loader::Ready(value);
+                    return true;
                 }
                 Err(_) => {
                     let _ = writeln!(log, "A background loader panicked");
+                    if let Some(previous) = previous {
+                        *self = Loader::Ready(previous);
+                    }
                 }
             }
         }
+        false
     }
 
     fn get(&self) -> Option<&T> {
         match self {
-            Loader::Ready(value) => Some(value),
+            Loader::Ready(value)
+            | Loader::Running {
+                previous: Some(value),
+                ..
+            } => Some(value),
             _ => None,
         }
     }
@@ -75,7 +104,7 @@ impl<T> Loader<T> {
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
 #[serde(untagged)]
 enum Id {
-    Number(i32),
+    Number(i64),
     String(String),
 }
 
@@ -209,9 +238,8 @@ impl<'a> Server<'a> {
         environments: Vec<project::Environment>,
         emacs_version: Option<String>,
     ) {
-        self.workspace = Loader::Idle;
         self.workspace_emacs_version = emacs_version;
-        self.workspace = Loader::Running(std::thread::spawn(move || {
+        self.workspace.spawn(std::thread::spawn(move || {
             let workspace = Workspace::build(environments, true);
             let mut messages = Vec::new();
             for env in &workspace.environments {
@@ -268,7 +296,7 @@ impl<'a> Server<'a> {
         let configured = user.emacs_path.clone();
         let roots = self.workspaces.clone();
         let cache = self.cache_dir.clone();
-        self.catalog = Loader::Running(std::thread::spawn(move || {
+        self.catalog.spawn(std::thread::spawn(move || {
             let mut messages = Vec::new();
             let emacs =
                 match catalog::locate_emacs(explicit.as_deref(), configured.as_deref(), &roots) {
@@ -304,7 +332,7 @@ impl<'a> Server<'a> {
     }
 
     fn loaders_ready(&self) -> bool {
-        self.catalog.get().is_some() && self.workspace.get().is_some()
+        self.catalog.is_ready() && self.workspace.is_ready()
     }
 
     fn ensure_loaded(&mut self) {
@@ -314,8 +342,8 @@ impl<'a> Server<'a> {
             self.start_loaders();
             reloaded = true;
         }
-        self.catalog.finish(self.log);
-        self.workspace.finish(self.log);
+        let catalog_finished = self.catalog.finish(self.log);
+        let workspace_finished = self.workspace.finish(self.log);
         let version_reloaded = if self.sync_workspace_emacs_version() {
             self.workspace.finish(self.log);
             true
@@ -328,12 +356,14 @@ impl<'a> Server<'a> {
             }
             let updated = workspace.refresh();
             if workspace.take_config_changed() {
+                self.reload_environment = true;
                 self.diagnostic_config_changed();
                 if std::mem::take(&mut self.reload_environment) {
                     self.start_loaders();
                     self.catalog.finish(self.log);
                     self.workspace.finish(self.log);
                     self.update_static_diagnostics();
+                    self.refresh_diagnostics();
                 }
                 return;
             }
@@ -342,8 +372,9 @@ impl<'a> Server<'a> {
                 return;
             }
         }
-        if (reloaded || !ready) && self.loaders_ready() {
+        if (reloaded || !ready || catalog_finished || workspace_finished) && self.loaders_ready() {
             self.update_static_diagnostics();
+            self.refresh_diagnostics();
         }
     }
 
@@ -357,22 +388,17 @@ impl<'a> Server<'a> {
     }
 
     fn refresh_loaded(&mut self) {
-        if let Loader::Running(handle) = &self.catalog
-            && handle.is_finished()
-        {
-            self.catalog.finish(self.log);
+        if self.catalog.is_finished() && self.catalog.finish(self.log) {
             self.update_static_diagnostics();
+            self.refresh_diagnostics();
         }
-        if let Loader::Running(handle) = &self.workspace
-            && handle.is_finished()
-        {
-            self.workspace.finish(self.log);
+        if self.workspace.is_finished() && self.workspace.finish(self.log) {
             self.update_static_diagnostics();
+            self.refresh_diagnostics();
         }
         if self.loaders_ready() {
             if std::mem::take(&mut self.reload_environment) {
                 self.start_loaders();
-                self.update_static_diagnostics();
             } else if self.sync_workspace_emacs_version() {
                 self.dependencies_changed();
             } else {
@@ -599,10 +625,7 @@ impl<'a> Server<'a> {
                 .ok_or(INVALID)
         };
         let Some(document) = self.documents.get(uri) else {
-            return Ok(match method {
-                "textDocument/definition" | "textDocument/declaration" => Value::Null,
-                _ => json!([]),
-            });
+            return Ok(json!([]));
         };
         let session = self.session.as_ref().ok_or(INVALID)?;
         let lines = Lines::new(&document.text, capabilities::position_encoding(session));
@@ -610,19 +633,6 @@ impl<'a> Server<'a> {
         Ok(match method {
             "textDocument/documentSymbol" => {
                 navigation::document_symbols(&document.tree, &lines, analysis())
-            }
-            "textDocument/definition" => {
-                navigation::definition(uri, &lines, analysis(), position()?, false)
-            }
-            "textDocument/declaration" => {
-                navigation::definition(uri, &lines, analysis(), position()?, true)
-            }
-            "textDocument/references" => {
-                let include = params
-                    .pointer("/context/includeDeclaration")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                navigation::references(uri, &lines, analysis(), position()?, include)
             }
             "textDocument/documentHighlight" => {
                 navigation::highlight(&lines, analysis(), position()?)
@@ -873,6 +883,9 @@ impl<'a> Server<'a> {
         let method = method.expect("a method was checked");
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         if let Some(id) = id {
+            if self.pending.contains_key(&id) {
+                return Dispatch::Reply(error(valid_id, -32600, "Duplicate request ID"));
+            }
             self.pending.insert(id.clone(), Request::default());
             let result = if method == "workspace/executeCommand"
                 && params.get("command").and_then(Value::as_str) == Some("elsmith.expandMacro")
@@ -1015,8 +1028,18 @@ pub fn run(
                 match serde_json::from_slice::<Value>(&frame) {
                     Ok(message) => match server.dispatch(message) {
                         Dispatch::Continue => {}
-                        Dispatch::Reply(response) => framing::write(&mut output, &response)?,
-                        Dispatch::Exit(code) => return Ok(code),
+                        Dispatch::Reply(response) => {
+                            for queued in server.outbox.drain(..) {
+                                framing::write(&mut output, &queued)?;
+                            }
+                            framing::write(&mut output, &response)?;
+                        }
+                        Dispatch::Exit(code) => {
+                            for queued in server.outbox.drain(..) {
+                                framing::write(&mut output, &queued)?;
+                            }
+                            return Ok(code);
+                        }
                     },
                     Err(_) => {
                         framing::write(&mut output, &error(&Value::Null, -32700, "Parse error"))?
@@ -1143,7 +1166,54 @@ mod tests {
         assert!(server.trust.permits(&root, &[]));
         assert_eq!(server.trust.epoch(), epoch_before);
         assert!(!server.reload_environment);
-        assert!(matches!(server.workspace, Loader::Running(_)));
+        assert!(matches!(server.workspace, Loader::Running { .. }));
         server.ensure_loaded();
+    }
+
+    #[test]
+    fn accepts_64_bit_ids_and_rejects_duplicate_pending_ids() {
+        let mut log = io::sink();
+        let mut server = Server::new(&mut log, Options::default());
+        server.enter(Event::Initialize);
+        server.enter(Event::Initialized);
+
+        let large_id = i64::from(u32::MAX) + 42;
+        server
+            .pending
+            .insert(Id::Number(large_id), Request::default());
+        let duplicate = json!({
+            "jsonrpc": "2.0",
+            "id": large_id,
+            "method": "shutdown",
+            "params": null
+        });
+        let Dispatch::Reply(dup_reply) = server.dispatch(duplicate) else {
+            panic!("duplicate pending ID must reply immediately");
+        };
+        assert_eq!(dup_reply["id"], json!(large_id));
+        assert_eq!(dup_reply["error"]["code"], -32600);
+        assert!(server.pending.contains_key(&Id::Number(large_id)));
+
+        let cancel = json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancelRequest",
+            "params": {"id": large_id}
+        });
+        let Dispatch::Reply(cancelled) = server.dispatch(cancel) else {
+            panic!("64-bit cancellation must reply");
+        };
+        assert_eq!(cancelled["id"], json!(large_id));
+        assert_eq!(cancelled["error"]["code"], -32800);
+
+        let shutdown = json!({
+            "jsonrpc": "2.0",
+            "id": large_id + 1,
+            "method": "shutdown"
+        });
+        let Dispatch::Reply(ok) = server.dispatch(shutdown) else {
+            panic!("64-bit shutdown must reply");
+        };
+        assert_eq!(ok["id"], json!(large_id + 1));
+        assert_eq!(ok["result"], Value::Null);
     }
 }
