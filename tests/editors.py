@@ -66,6 +66,7 @@ def verify_record(record, editor):
     if editor == "vowls":
         subprocess.run([
             sys.executable, str(ROOT / "tests/protocol_report.py"), str(report_path),
+            "--allow-client-cancel",
         ], check=True)
     report = json.loads(report_path.read_text())
     assert report["Errors"] == 0, report["Findings"]

@@ -5,18 +5,18 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-parts.url = "github:hercules-ci/flake-parts";
     treefmt-nix.url = "github:numtide/treefmt-nix";
-    leanfran.url = "github:conao3/lean-leanfran/38b96a4350d38eb51ec69a645f816be766859970";
+    leanfran.url = "github:conao3/lean-leanfran";
     leanfran.inputs.nixpkgs.follows = "nixpkgs";
     leankeel = {
-      url = "github:conao3/rust-leankeel/a5815bf6a1432902444e14514e26b9421ea0a1f0";
+      url = "github:conao3/rust-leankeel";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.leanfran.follows = "leanfran";
     };
-    touchstone.url = "github:conao3/rust-lsp-touchstone/b47561b63e0826ef1fb095f0a3bf8d619eb6d637";
+    touchstone.url = "github:conao3/rust-lsp-touchstone";
     touchstone.inputs.nixpkgs.follows = "nixpkgs";
-    vow.url = "github:conao3/vow.el/329d89a83215a9c8ec37930b48366ad8dc551ef6";
+    vow.url = "github:conao3/vow.el";
     vow.flake = false;
-    vowls.url = "github:conao3/vowls.el/a1727c661ba1362c6bdcf86e2f157acf820c184e";
+    vowls.url = "github:conao3/vowls.el";
     vowls.flake = false;
   };
 
