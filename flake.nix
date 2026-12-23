@@ -5,6 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-parts.url = "github:hercules-ci/flake-parts";
     treefmt-nix.url = "github:numtide/treefmt-nix";
+    crane.url = "github:ipetkov/crane";
     leanfran.url = "github:conao3/lean-leanfran";
     leanfran.inputs.nixpkgs.follows = "nixpkgs";
     leankeel = {
@@ -30,18 +31,42 @@
       ];
       perSystem =
         { pkgs, system, ... }:
-        {
-          packages.default = pkgs.rustPlatform.buildRustPackage {
+        let
+          inherit (pkgs) lib;
+          craneLib = inputs.crane.mkLib pkgs;
+          commonArgs = {
             pname = "elsmith";
-            version = (pkgs.lib.importTOML ./Cargo.toml).package.version;
-            src = pkgs.lib.cleanSource ./.;
-            cargoLock.lockFile = ./Cargo.lock;
-            meta = {
-              mainProgram = "elsmith";
-              license = pkgs.lib.licenses.gpl3Plus;
-              platforms = pkgs.lib.platforms.unix;
+            version = (lib.importTOML ./Cargo.toml).package.version;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./.leanfran
+                ./Cargo.lock
+                ./Cargo.toml
+                ./build.rs
+                ./data/package-lint
+                ./lean
+                ./src
+                ./tests/fixtures
+                (lib.fileset.fileFilter (file: file.hasExt "rs") ./tests)
+              ];
             };
+            strictDeps = true;
+            LEANFRAN_OFFLINE = "1";
           };
+        in
+        {
+          packages.default = craneLib.buildPackage (
+            commonArgs
+            // {
+              cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+              meta = {
+                mainProgram = "elsmith";
+                license = lib.licenses.gpl3Plus;
+                platforms = lib.platforms.unix;
+              };
+            }
+          );
           devShells.default = pkgs.mkShell {
             packages = with pkgs; [
               cargo

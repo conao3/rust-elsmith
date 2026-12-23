@@ -85,5 +85,5 @@ Every function has zero untested and zero timed-out mutants. Untyped mutants are
 - `nix develop --command make check-protocol` scores the strict-client session and two proxy sessions, one with no client capabilities and one with UTF-8, Markdown and resolve support.
 - `nix develop --command make check-editors` exercises Emacs 31.1 (vowls and Eglot) and Neovim against the server through `lsp-touchstone`.
 - `nix develop --command make bench-slo` measures startup and latency targets against the release build and writes `test-out/slo.json`.
-- `nix build` builds the packaged CLI. `./result/bin/elsmith --version` checks the result.
+- `nix build` builds the packaged CLI with crane, which keeps the dependencies in their own derivation, and runs the Rust tests without Emacs. `./result/bin/elsmith --version` checks the result.
 - `gh actions-lock --verify` checks workflow action pins.
