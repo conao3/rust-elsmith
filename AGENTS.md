@@ -76,7 +76,7 @@ Every function has zero untested and zero timed-out mutants. Untyped mutants are
 ## Verification
 
 - `nix fmt -- --ci` checks formatting.
-- `nix develop --command make check` runs format, lint, the Lean proof build, leankeel proof hygiene for `lean/LeanRustGen/Embed/elsmith` using `leankeel.toml`, generated-file checks and Rust tests. The tests include the Emacs 31.1 `lisp/` corpus and a catalog built from the devShell Emacs, so run them in the devShell. Tests with a fake Emacs installation cover an `.el.gz` library and installed and missing C sources, and another test runs with no Emacs at all.
+- `nix develop --command make check` runs format, lint, the Lean proof build, leankeel proof hygiene for `lean/LeanRustGen/Embed/elsmith` using `leankeel.toml`, generated-file checks and Rust tests. The tests include the Emacs 31.1 `lisp/` corpus and a catalog built from the devShell Emacs, so run them in the devShell. `make --jobs check` runs the Lean checks and the Rust tests in parallel, and `check-format`, `check-lint`, `check-lean` and `check-tests` run one part. Tests with a fake Emacs installation cover an `.el.gz` library and installed and missing C sources, and another test runs with no Emacs at all.
 - `nix develop --command make corpus` prints the corpus statistics: lossless files, error nodes, form-count mismatches against Emacs `read`, incremental edits and analysis counts.
 - `nix develop --command make lexical-oracle` regenerates the expected cookies of `tests/fixtures/lexical/` with Emacs.
 - `nix develop --command make scope-oracle` regenerates the `elisp-scope` roles of `tests/fixtures/scope/` with Emacs.

@@ -25,7 +25,7 @@ jobs:
           fi
           gh actions-lock --verify
       - uses: cachix/install-nix-action@v32.1.1
-      - run: nix develop --command make check
+      - run: nix develop --command make --jobs --output-sync=target check
       - run: nix build
       - run: ./result/bin/elsmith --version
       - run: nix develop --command make check-protocol check-editors ELSMITH_BINARY=result/bin/elsmith

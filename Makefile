@@ -1,4 +1,4 @@
-.PHONY: build check audit check-binary check-protocol check-editors corpus lexical-oracle scope-oracle bench-startup bench-slo
+.PHONY: build check check-format check-lint check-lean check-tests audit check-binary check-protocol check-editors corpus lexical-oracle scope-oracle bench-startup bench-slo
 
 EMACS_LISP = $$(emacs -Q --batch --eval '(princ (expand-file-name "../lisp" data-directory))')
 
@@ -10,13 +10,22 @@ ELSMITH_BINARY = target/debug/elsmith
 check-binary: build
 endif
 
-check:
+check: check-format check-lint check-lean check-tests
+
+check-format:
 	nix fmt -- --ci
+
+check-lint:
 	cargo clippy --all-targets -- -D warnings
+
+# The build script writes lean/ and .leanfran/ while check-lint compiles the crate.
+check-lean: check-lint
 	lake -d lean build --wfail
 	leankeel --output text source check-source --config leankeel.toml --paths lean/LeanRustGen/Embed/elsmith
 	git diff --exit-code -- .leanfran lean
 	@test -z "$$(git ls-files --others --exclude-standard -- .leanfran lean)"
+
+check-tests: check-lint
 	lisp="$(EMACS_LISP)" && { test -d "$$lisp" || { echo "Emacs Lisp directory not found: $$lisp" >&2; exit 1; }; } && ELSMITH_REQUIRE_CORPUS=1 ELSMITH_EMACS_LISP="$$lisp" cargo test
 	python3 tests/refactoring.py --binary "$(ELSMITH_BINARY)"
 
