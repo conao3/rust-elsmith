@@ -17,8 +17,8 @@ check:
 	leankeel --output text source check-source --config leankeel.toml --paths lean/LeanRustGen/Embed/elsmith
 	git diff --exit-code -- .leanfran lean
 	@test -z "$$(git ls-files --others --exclude-standard -- .leanfran lean)"
-	lisp="$(EMACS_LISP)" && test -d "$$lisp" && ELSMITH_EMACS_LISP="$$lisp" cargo test
-	python3 tests/refactoring.py
+	lisp="$(EMACS_LISP)" && { test -d "$$lisp" || { echo "Emacs Lisp directory not found: $$lisp" >&2; exit 1; }; } && ELSMITH_REQUIRE_CORPUS=1 ELSMITH_EMACS_LISP="$$lisp" cargo test
+	python3 tests/refactoring.py --binary "$(ELSMITH_BINARY)"
 
 audit:
 	lake -d audit build --wfail
@@ -37,7 +37,7 @@ check-editors: check-binary
 	python3 tests/editors.py --binary "$(ELSMITH_BINARY)"
 
 corpus:
-	lisp="$(EMACS_LISP)" && test -d "$$lisp" && ELSMITH_EMACS_LISP="$$lisp" cargo test --test corpus -- --nocapture
+	lisp="$(EMACS_LISP)" && { test -d "$$lisp" || { echo "Emacs Lisp directory not found: $$lisp" >&2; exit 1; }; } && ELSMITH_REQUIRE_CORPUS=1 ELSMITH_EMACS_LISP="$$lisp" cargo test --test corpus -- --nocapture
 
 lexical-oracle:
 	python3 tests/lexical_oracle.py tests/fixtures/lexical

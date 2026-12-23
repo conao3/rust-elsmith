@@ -4,7 +4,7 @@
 
 Copyright (C) 2014-2026  Steve Purcell, Fanael Linithien and contributors
 
-The files are distributed under the GNU General Public License, version 3 or later (GPL-3.0-or-later), the license of package-lint and of Elsmith.
+The files are distributed under the GNU General Public License, version 3 or later (GPL-3.0-or-later), the license of package-lint and of elsmith.
 
 - `stdlib-changes` lists, for each Emacs release from 24.1, the functions, variables and features added and removed.
 - `compat-symbols` is a cons cell `(VARIABLES . FUNCTIONS)` of the symbols that the `compat` package provides.

@@ -1,6 +1,6 @@
 # Development
 
-Elsmith is an Emacs Lisp language server. The executable synchronizes text over stdio, parses it into a lossless syntax tree, resolves Lisp-2 symbol identities and indexes the workspace. It answers navigation, completion, hover, signature help, semantic token, inlay hint and workspace symbol requests. It reads an Emacs catalog extracted by an isolated `emacs -Q --batch`, reads the `lexical-binding` cookie and manages the user trust list.
+elsmith is an Emacs Lisp language server. The executable synchronizes text over stdio, parses it into a lossless syntax tree, resolves Lisp-2 symbol identities and indexes the workspace. It answers navigation, completion, hover, signature help, semantic token, inlay hint and workspace symbol requests. It reads an Emacs catalog extracted by an isolated `emacs -Q --batch`, reads the `lexical-binding` cookie and manages the user trust list.
 
 - Use English for code, tests, commit messages and documentation.
 - Keep pure protocol and editing rules in Lean and call the generated Rust functions from the server.
@@ -25,7 +25,7 @@ Elsmith is an Emacs Lisp language server. The executable synchronizes text over 
 
 `src/position.rs` proves that position and offset round-trip at character boundaries, past-end positions clamp to the final boundary, and positions inside a character are identified exactly between the corresponding encoded boundaries. The tail-recursive traversals agree with the structural specification. The replacement theorems prove preservation of the prefix and suffix, insertion at the edit start, the resulting scalar length, identity on self-replacement and whole-buffer replacement. Rust tests compare sequential LSP edits with the Lean scalar-range specification.
 
-`src/lifecycle.rs` proves the necessary and sufficient conditions for entering ready, running, stopped and exited states and for rejecting transitions. Ordinary requests require a running session. The reply theorems state when completion or cancellation can claim a response and show that two serialized claims yield exactly one response. Rust serializes the claims with an atomic swap and tests it with competing threads. M0's stdio requests are handled synchronously.
+`src/lifecycle.rs` proves the necessary and sufficient conditions for entering ready, running, stopped and exited states and for rejecting transitions. Ordinary requests require a running session. The reply theorems state when completion or cancellation can claim a response and show that two serialized claims yield exactly one response. Rust serializes the claims with an atomic swap and tests it with competing threads. Ordinary LSP requests run synchronously on the server loop, while catalog extraction, workspace indexing, Emacs diagnostics and macro expansion run in background jobs.
 
 `src/capabilities.rs` proves that negotiation picks the first supported client preference, skips unknown encodings and defaults to UTF-16. The edit permission requires the declared property. The file-watcher and server progress declarations affect their associated permissions independently of the encoding and edit permission.
 
@@ -35,7 +35,7 @@ Elsmith is an Emacs Lisp language server. The executable synchronizes text over 
 
 `src/signature.rs` proves how a call argument maps to a parameter. An argument before the end of the positional parameters selects its own slot, `&rest` absorbs every later argument, and arguments beyond a fixed arity select nothing. After the positional slots, `&key` arguments alternate between keyword and value, and the keyword before a value selects the parameter with that name. `parse_usage` reads the argument list from an Emacs usage string or a source arglist, and `active_parameter` calls the generated `activeParameter`.
 
-`src/semantic.rs` classifies each symbol with the role names of Emacs 31.1 `elisp-scope`. `tests/fixtures/scope/expected.json` holds the roles, positions and binder positions that `make scope-oracle` collects from Emacs. The test requires the same role and binder at every position Emacs reports. `extras.txt` pins the positions that only Elsmith reports, such as the body of `dolist` and the metadata of `defcustom`.
+`src/semantic.rs` classifies each symbol with the role names of Emacs 31.1 `elisp-scope`. `tests/fixtures/scope/expected.json` holds the roles, positions and binder positions that `make scope-oracle` collects from Emacs. The test requires the same role and binder at every position Emacs reports. `extras.txt` pins the positions that only elsmith reports, such as the body of `dolist` and the metadata of `defcustom`.
 
 `src/diagnostic_generation.rs` proves that diagnostics are accepted exactly when the document is open and all five generation fields match. It rejects close, reopen, edits, dependency changes, configuration changes and trust revocation. Rust tests exercise generation invalidation and Emacs process cleanup through stdio.
 
@@ -83,5 +83,7 @@ Every function has zero untested and zero timed-out mutants. Untyped mutants are
 - `nix develop --command make bench-startup` measures the startup with and without the catalog cache and writes `test-out/startup.json`.
 - `nix develop --command make audit` checks proof coverage against mutations.
 - `nix develop --command make check-protocol` scores the strict-client session and two proxy sessions, one with no client capabilities and one with UTF-8, Markdown and resolve support.
+- `nix develop --command make check-editors` exercises Emacs 31.1 (vowls and Eglot) and Neovim against the server through `lsp-touchstone`.
+- `nix develop --command make bench-slo` measures startup and latency targets against the release build and writes `test-out/slo.json`.
 - `nix build` builds the packaged CLI. `./result/bin/elsmith --version` checks the result.
 - `gh actions-lock --verify` checks workflow action pins.

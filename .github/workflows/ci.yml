@@ -11,10 +11,22 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify workflow action lockfile
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh actions-lock --help >/dev/null 2>&1; then
+            gh extension install github/gh-actions-lock
+          fi
+          gh actions-lock --verify
       - uses: cachix/install-nix-action@v32.1.1
       - run: nix develop --command make check
       - run: nix build
-      - run: nix develop --command make check-protocol
-      - run: nix develop --command make check-editors
+      - run: ./result/bin/elsmith --version
+      - run: nix develop --command make check-protocol check-editors ELSMITH_BINARY=result/bin/elsmith
+      - run: nix develop --command cargo publish --locked --dry-run

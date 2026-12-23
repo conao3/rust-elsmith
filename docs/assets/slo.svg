@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1100" height="824" viewBox="0 0 1100 824" role="img" aria-labelledby="title desc" font-family="system-ui, -apple-system, 'Noto Sans', sans-serif">
-  <title id="title">Elsmith measured response times</title>
+  <title id="title">elsmith measured response times</title>
   <desc id="desc">Measured response times across 12 benchmarks in two millisecond-scaled panels: Rust core operations (0 to 6 ms) and batch Emacs operations (0 to 2,000 ms). All 12 measurements met their targets.</desc>
   <style>
     .heading { font-size: 24px; font-weight: 700; fill: #f4f4f5; }

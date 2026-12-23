@@ -1,5 +1,5 @@
 local cfg = vim.json.decode(table.concat(vim.fn.readfile(vim.env.ELSMITH_EDITOR_CONFIG), "\n"))
-local group = vim.api.nvim_create_augroup("ElsmithTest", {})
+local group = vim.api.nvim_create_augroup("elsmith_test", {})
 local exit_status
 vim.cmd("filetype on")
 
@@ -23,7 +23,7 @@ local function wait(predicate, description)
 end
 
 vim.cmd.edit(vim.fn.fnameescape(cfg.commonLisp))
-assert(vim.bo.filetype == "lisp" and #vim.lsp.get_clients() == 0, "Common Lisp activated Elsmith")
+assert(vim.bo.filetype == "lisp" and #vim.lsp.get_clients() == 0, "Common Lisp activated elsmith")
 vim.cmd.edit(vim.fn.fnameescape(cfg.file))
 vim.bo.shiftwidth = 8
 vim.bo.expandtab = true
@@ -67,7 +67,7 @@ wait(function()
     end
   end
   return false
-end, "Elsmith entry in vim.diagnostic")
+end, "elsmith entry in vim.diagnostic")
 
 local hover = request("textDocument/hover", point("(seq-filt"))
 assert(vim.inspect(hover.contents):find("seq-filter", 1, true))

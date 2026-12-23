@@ -153,6 +153,10 @@ fn fixtures_reparse_incrementally_like_a_full_parse() {
 #[test]
 fn emacs_lisp_corpus() {
     let Ok(lisp) = std::env::var("ELSMITH_EMACS_LISP") else {
+        assert!(
+            std::env::var_os("ELSMITH_REQUIRE_CORPUS").is_none(),
+            "ELSMITH_EMACS_LISP must be set when ELSMITH_REQUIRE_CORPUS=1"
+        );
         eprintln!("ELSMITH_EMACS_LISP is unset; `make check` sets it from the devShell Emacs");
         return;
     };

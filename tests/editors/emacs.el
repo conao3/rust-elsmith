@@ -119,7 +119,7 @@
                       (string-match-p (concat "Unused local variable.*" needle)
                                       (flymake-diagnostic-text diagnostic)))
                     (flymake-diagnostics)))
-         "Elsmith diagnostic in Flymake")
+         "elsmith diagnostic in Flymake")
         (let* ((hover (elsmith-test-request :textDocument/hover
                                             (elsmith-test-point "(seq-filt")))
                (contents (plist-get hover :contents)))

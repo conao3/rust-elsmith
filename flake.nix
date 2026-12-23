@@ -1,5 +1,5 @@
 {
-  description = "Elsmith: an Emacs Lisp language server";
+  description = "elsmith: an Emacs Lisp language server";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";

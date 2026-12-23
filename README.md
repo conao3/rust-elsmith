@@ -20,8 +20,12 @@
   <a href="#install-and-run">Install and run</a> |
   <a href="#cli">CLI</a> |
   <a href="#workspace-trust">Workspace trust</a> |
+  <a href="#diagnostics-and-code-actions">Diagnostics and code actions</a> |
+  <a href="#editor-setup">Editor setup</a> |
+  <a href="#lean-verification">Lean verification</a> |
   <a href="#development">Development</a> |
-  <a href="#lean-verification">Lean verification</a>
+  <a href="#performance">Performance</a> |
+  <a href="#release">Release</a>
 </p>
 
 # elsmith
@@ -79,7 +83,7 @@ nix profile add github:conao3/rust-elsmith
 
 The flake supports x86_64 Linux and aarch64 macOS. From a checkout, use `nix run . -- server run-server`.
 
-Once the crate is published, install it from crates.io with Cargo.
+Install elsmith from crates.io with Cargo.
 
 ```bash
 cargo install elsmith --locked
@@ -117,7 +121,7 @@ The user manages trust with `elsmith trust add-root` and `elsmith trust remove-r
 
 Each workspace root must match a canonical directory in the list. Resolved file and dependency targets must also lie inside a trusted canonical root, including targets reached through symbolic links. The server tracks an epoch that advances when it observes a revocation. Changes to trust come exclusively from the user allowlist. Initialization options, configuration notifications, project files and execute commands have no trust authority.
 
-Trust delegates permission to execute project code during byte compilation, linting and macro expansion. Grant it only to projects and dependencies you are willing to execute. Each job has its own temporary directory, a cleared environment and a ten-second time limit. Job code runs with the server user's OS permissions. Revocation stops running jobs and clears their diagnostics and macro expansions. The catalog job uses only the user-chosen Emacs binary and standard libraries, so it runs in untrusted workspaces as well.
+Trust delegates permission to execute project code during byte compilation, linting and macro expansion. Grant it only to projects and dependencies you are willing to execute. Each job has its own temporary directory, a cleared environment and a ten-second time limit. Job code runs with the server user's OS permissions. Revocation stops running jobs and clears their diagnostics and macro expansions. On Unix, stopping or timing out a job kills its process group; automatic parent-death termination and subreaper collection of detached grandchildren (via `PR_SET_PDEATHSIG` and `PR_SET_CHILD_SUBREAPER`) are Linux-specific guarantees. The catalog job uses only the user-chosen Emacs binary and standard libraries, so it runs in untrusted workspaces as well.
 
 ## Diagnostics and code actions
 
@@ -129,7 +133,7 @@ Code actions can prefix an unused lexical local with `_` or insert a `require` f
 
 ### Suppressing diagnostics
 
-Static diagnostic codes (`syntax`, `footer-lexical-binding`, `unused-local`, `missing-require`, `unbound-symbol`, `arity`, `emacs-version-requirement`) and trusted Emacs diagnostic sources (`byte-compile` / `elsmith-bytecomp`, `checkdoc` / `elsmith-checkdoc`, `package-lint` / `elsmith-package-lint`) can be disabled in `$XDG_CONFIG_HOME/elsmith/config.toml`, in the workspace `elsmith.toml`, or through LSP `initializationOptions` and `workspace/didChangeConfiguration`. Later layers merge on top of earlier ones, and `enabled` re-enables an entry disabled by an earlier layer. Repeat `--disable CODE` on `server run-server` to suppress a code after every layer; `enabled` cannot re-enable it. An unknown code passed to `--disable` exits with 254. The key is `disabled`, not `disable`. Unknown keys of `config.toml`, of `elsmith.toml`, of their `[diagnostics]` tables and of the LSP `diagnostics` settings, and unknown codes in any of them, are ignored and written to the server log (`--log-file` or `--debug`).
+Static diagnostic codes (`syntax`, `footer-lexical-binding`, `unused-local`, `missing-require`, `unbound-symbol`, `arity`, `emacs-version-requirement`) and trusted Emacs diagnostic sources (`byte-compile` / `bytecomp` / `elsmith-bytecomp`, `checkdoc` / `elsmith-checkdoc`, `package-lint` / `elsmith-package-lint`) can be disabled in `$XDG_CONFIG_HOME/elsmith/config.toml`, in the workspace `elsmith.toml`, or through LSP `initializationOptions` and `workspace/didChangeConfiguration`. Later layers merge on top of earlier ones, and `enabled` re-enables an entry disabled by an earlier layer. Repeat `--disable CODE` on `server run-server` to suppress a code after every layer; `enabled` cannot re-enable it. An unknown code passed to `--disable` exits with 254. The key is `disabled`, not `disable`. Unknown keys of `config.toml`, of `elsmith.toml`, of their `[diagnostics]` tables and of the LSP `diagnostics` settings, and unknown codes in any of them, are ignored and written to the server log (`--log-file` or `--debug`).
 
 ```toml
 # elsmith.toml or $XDG_CONFIG_HOME/elsmith/config.toml
@@ -183,7 +187,7 @@ let client;
 async function startClient() {
   client = new LanguageClient(
     "elsmith",
-    "Elsmith",
+    "elsmith",
     { command: "elsmith", args: ["server", "run-server"] },
     { documentSelector: [{ scheme: "file", language: "emacs-lisp", pattern: "**/*.el" }] },
   );

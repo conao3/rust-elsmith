@@ -1,3 +1,4 @@
+import argparse
 import os
 import subprocess
 import tempfile
@@ -7,6 +8,19 @@ from protocol_proxy import at, event, receive_reply, send
 
 HEADER = ";;; -*- lexical-binding: t -*-\n"
 OPTIONS = {"tabSize": 8, "insertSpaces": True}
+
+
+def parse_binary():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--binary",
+        default=os.environ.get("ELSMITH_BINARY", "target/debug/elsmith"),
+    )
+    args, _ = parser.parse_known_args()
+    return args.binary
+
+
+BINARY = parse_binary()
 
 
 def position(text, start):
@@ -34,7 +48,7 @@ class Session:
     def __init__(self, directory):
         self.id = 0
         self.process = subprocess.Popen(
-            ["target/debug/elsmith", "server", "run-server"],
+            [BINARY, "server", "run-server"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             env=dict(os.environ, ELSMITH_CONFIG_DIR=str(directory / "config")),

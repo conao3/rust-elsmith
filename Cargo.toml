@@ -9,12 +9,24 @@ repository = "https://github.com/conao3/rust-elsmith"
 readme = "README.md"
 keywords = ["emacs", "elisp", "language-server", "lsp"]
 categories = ["development-tools", "command-line-utilities"]
+exclude = [
+    ".github/",
+    "AGENTS.md",
+    "Makefile",
+    "audit/",
+    "docs/",
+    "flake.lock",
+    "flake.nix",
+    "lean/",
+    "leankeel.toml",
+    "tests/",
+]
 
 [package.metadata]
 changelog = "https://github.com/conao3/rust-elsmith/releases"
 
 [dependencies]
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive"] }
 flate2 = "1"
 ignore = "0.4"
 libc = "0.2"
