@@ -617,6 +617,14 @@ impl Workspace {
         let mut chosen: BTreeMap<String, (u8, PathBuf)> = BTreeMap::new();
         for entry in entries.flatten() {
             let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".#") || name == ".dir-locals.el")
+                || !path.is_file()
+            {
+                continue;
+            }
             if let Some((stem, rank)) = dependency_stem_and_rank(&path) {
                 match chosen.entry(stem.to_owned()) {
                     std::collections::btree_map::Entry::Vacant(slot) => {
@@ -678,10 +686,12 @@ impl Workspace {
                     rewalk.contains(&path) || self.watched.get(&path) != dir_id(&path).as_ref();
                 if !dependency
                     && needs_rewalk
-                    && let Some(env) = self
+                    && let Some((env, _)) = self
                         .environments
                         .iter()
-                        .position(|env| path.starts_with(&env.root))
+                        .enumerate()
+                        .filter(|(_, env)| path.starts_with(&env.root))
+                        .max_by_key(|(_, env)| env.root.components().count())
                 {
                     self.drop_subtree(&path);
                     if !self.dependency_dirs.iter().any(|dir| path.starts_with(dir)) {
@@ -703,7 +713,15 @@ impl Workspace {
                 continue;
             }
             if !dependency
-                && path.file_name().and_then(|name| name.to_str()) == Some("elsmith.toml")
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        matches!(
+                            name,
+                            "elsmith.toml" | "Keg" | "Eask" | "Cask" | ".dir-locals.el"
+                        )
+                    })
                 && self
                     .roots
                     .iter()
@@ -716,8 +734,44 @@ impl Workspace {
                 updated += self.drop_subtree(&path);
                 continue;
             }
-            if !(is_elisp(&path) || (dependency && dependency_stem_and_rank(&path).is_some())) {
+            let valid_dep = dependency
+                && !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".#") || name == ".dir-locals.el")
+                && dependency_stem_and_rank(&path).is_some();
+            if !(is_elisp(&path) || valid_dep) {
                 continue;
+            }
+            if dependency
+                && let (Some(parent), Some((stem, rank))) =
+                    (path.parent(), dependency_stem_and_rank(&path))
+            {
+                let higher_exists = self.files.keys().any(|other| {
+                    other != &path
+                        && other.parent() == Some(parent)
+                        && dependency_stem_and_rank(other).is_some_and(
+                            |(other_stem, other_rank)| other_stem == stem && other_rank > rank,
+                        )
+                });
+                if higher_exists {
+                    continue;
+                }
+                let lower_siblings: Vec<PathBuf> = self
+                    .files
+                    .keys()
+                    .filter(|other| {
+                        *other != &path
+                            && other.parent() == Some(parent)
+                            && dependency_stem_and_rank(other).is_some_and(
+                                |(other_stem, other_rank)| other_stem == stem && other_rank < rank,
+                            )
+                    })
+                    .cloned()
+                    .collect();
+                for lower in lower_siblings {
+                    self.remove_file(&lower);
+                }
             }
             let read = if dependency {
                 FileIndex::read_dependency(&path)
@@ -1036,5 +1090,78 @@ mod tests {
         );
         assert!(file.may_mention("(d-fn 1)", "demo-fn"));
         assert!(!file.may_mention("(other-fn 1)", "demo-fn"));
+    }
+
+    #[test]
+    fn refresh_detects_project_files_and_skips_lower_rank_compiled_dependencies() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let pkg = root.join("proj");
+        let dep = root.join("dep");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::create_dir_all(&dep).unwrap();
+        fs::write(dep.join("lib.el"), "(defun dep-fn () 1)\n(provide 'lib)\n").unwrap();
+        fs::write(pkg.join("Eask"), "(package \"proj\" \"0.1\" \"d\")\n").unwrap();
+
+        let mut env = crate::project::resolve(
+            &pkg,
+            &crate::project::Inputs {
+                user: &crate::project::UserConfig::default(),
+                emacs_version: Some("31.1"),
+                trusted: false,
+                emacs_load_path: None,
+            },
+        );
+        env.load_paths.push(LoadPath {
+            path: dep.clone(),
+            source: "elsmith.toml",
+        });
+        let mut ws = Workspace::build(vec![env], false);
+        assert_eq!(ws.files_defining("dep-fn").count(), 1);
+
+        // Adding a lower-rank .elc next to an indexed .el must not duplicate definitions.
+        let elc = dep.join("lib.elc");
+        fs::write(
+            &elc,
+            b";ELC\x17\0\0\0\n(defalias 'dep-fn #[0 \"\" [] 0])\n(provide 'lib)\n",
+        )
+        .unwrap();
+        ws.mark_changed(elc);
+        assert_eq!(ws.refresh(), 0);
+        assert_eq!(ws.files_defining("dep-fn").count(), 1);
+
+        // Lock files and .dir-locals.el inside dependency directories must be ignored.
+        fs::write(dep.join(".#lib.el"), "(defun lock-fn () 1)\n").unwrap();
+        fs::write(dep.join(".dir-locals.el"), "((nil . ()))\n").unwrap();
+        ws.mark_changed(dep.join(".#lib.el"));
+        ws.mark_changed(dep.join(".dir-locals.el"));
+        assert_eq!(ws.refresh(), 0);
+        assert_eq!(ws.files_defining("lock-fn").count(), 0);
+
+        // Updating Eask or .dir-locals.el must mark config_changed.
+        ws.mark_changed(pkg.join("Eask"));
+        ws.refresh();
+        assert!(ws.take_config_changed());
+
+        // Rewalking a directory under a nested workspace root must select the deepest matching root.
+        let inner = pkg.join("nested");
+        let skip = inner.join("vendor");
+        fs::create_dir_all(&skip).unwrap();
+        fs::write(inner.join("keep.el"), "(defun inner-keep () 1)\n").unwrap();
+        fs::write(skip.join("skip.el"), "(defun inner-skip () 1)\n").unwrap();
+        let outer_env = Environment {
+            root: pkg.clone(),
+            ..Environment::default()
+        };
+        let inner_env = Environment {
+            root: inner.clone(),
+            ignored: vec![skip.clone()],
+            ..Environment::default()
+        };
+        let mut nested_ws = Workspace::build(vec![outer_env, inner_env], false);
+        nested_ws.mark_changed(inner);
+        nested_ws.refresh();
+        assert_eq!(nested_ws.files_defining("inner-keep").count(), 1);
+        assert_eq!(nested_ws.files_defining("inner-skip").count(), 0);
     }
 }

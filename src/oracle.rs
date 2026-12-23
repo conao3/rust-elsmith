@@ -1,6 +1,6 @@
 use std::fs;
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -72,19 +72,23 @@ impl Job {
     }
 
     pub fn poll(&mut self) -> io::Result<Option<Value>> {
-        if self.started.elapsed() >= Duration::from_secs(10) {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Emacs oracle timed out",
-            ));
-        }
         let Some(status) = self.child.try_wait()? else {
+            if self.started.elapsed() >= Duration::from_secs(10) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Emacs oracle timed out",
+                ));
+            }
             return Ok(None);
         };
         if !status.success() {
-            return Err(io::Error::other(format!(
-                "Emacs oracle exited with {status}"
-            )));
+            let tail = stderr_tail(&self.dir.path().join("stderr.log"));
+            let message = if tail.is_empty() {
+                format!("Emacs oracle exited with {status}")
+            } else {
+                format!("Emacs oracle exited with {status}: {tail}")
+            };
+            return Err(io::Error::other(message));
         }
         let result = fs::read(self.dir.path().join("result.json"))?;
         let result: Value = serde_json::from_slice(&result)?;
@@ -95,10 +99,42 @@ impl Job {
     }
 }
 
+fn stderr_tail(path: &Path) -> String {
+    let Ok(file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    if file.take(8192).read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .rev()
+        .take(3)
+        .collect();
+    lines.into_iter().rev().collect::<Vec<_>>().join(" | ")
+}
+
 impl Drop for Job {
     fn drop(&mut self) {
         self.control.take();
-        let _ = self.child.wait();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(None) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return;
+                }
+            }
+        }
     }
 }
 

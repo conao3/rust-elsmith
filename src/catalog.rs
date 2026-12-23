@@ -236,11 +236,17 @@ fn stdlib_fingerprint(load_path: &[String]) -> String {
 }
 
 pub fn extract(emacs: &Path) -> io::Result<Extracted> {
+    use std::os::unix::process::CommandExt;
+
+    const MAX_EXTRACT_STDERR_BYTES: u64 = 64 * 1024;
+    const MAX_CATALOG_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
     let work = tempfile::tempdir()?;
     let scripts = tempfile::tempdir()?;
     let script = scripts.path().join("extract.el");
     fs::write(&script, EXTRACTOR)?;
-    let mut child = Command::new(emacs)
+    let mut command = Command::new(emacs);
+    command
         .arg("-Q")
         .arg("--batch")
         .arg("-l")
@@ -251,12 +257,29 @@ pub fn extract(emacs: &Path) -> io::Result<Extracted> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stderr = child.stderr.take().expect("stderr is piped");
+        .process_group(0);
+    #[cfg(target_os = "linux")]
+    {
+        let parent = unsafe { libc::getpid() };
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = command.spawn()?;
+    let group = child.id() as libc::pid_t;
+    let stderr = child.stderr.take().expect("stderr is piped");
     let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text);
-        text
+        let mut raw = Vec::new();
+        let _ = stderr.take(MAX_EXTRACT_STDERR_BYTES).read_to_end(&mut raw);
+        String::from_utf8_lossy(&raw).into_owned()
     });
     let started = Instant::now();
     let status = loop {
@@ -264,8 +287,10 @@ pub fn extract(emacs: &Path) -> io::Result<Extracted> {
             break status;
         }
         if started.elapsed() > TIMEOUT {
+            unsafe { libc::kill(-group, libc::SIGKILL) };
             let _ = child.kill();
             let _ = child.wait();
+            let _ = reader.join();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "Emacs did not finish the catalog extraction",
@@ -280,7 +305,24 @@ pub fn extract(emacs: &Path) -> io::Result<Extracted> {
             "Emacs exited with {status} during the catalog extraction: {tail}"
         )));
     }
-    let bytes = fs::read(work.path().join("catalog.json"))?;
+    let json_path = work.path().join("catalog.json");
+    let meta = fs::metadata(&json_path)?;
+    if meta.len() > MAX_CATALOG_JSON_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The catalog output exceeds the maximum allowed size",
+        ));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&json_path)?
+        .take(MAX_CATALOG_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CATALOG_JSON_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The catalog output exceeds the maximum allowed size",
+        ));
+    }
     let text = String::from_utf8_lossy(&bytes);
     let data: Extracted = serde_json::from_str(&text)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -345,6 +387,9 @@ impl Catalog {
                 let Some(file) = path.file_name().and_then(OsStr::to_str) else {
                     continue;
                 };
+                if file.starts_with(".#") || file == ".dir-locals.el" || !path.is_file() {
+                    continue;
+                }
                 let stem = file
                     .strip_suffix(".el.gz")
                     .or_else(|| file.strip_suffix(".el"))
@@ -646,13 +691,40 @@ impl Catalog {
                     .join(dir)
                     .join(Path::new(name).file_name().unwrap_or_default())
             });
+        let source_meta = fs::metadata(source)?;
+        let source_stamp = {
+            let modified = source_meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or((0, 0), |dur| (dur.as_secs(), dur.subsec_nanos()));
+            format!("{}:{}:{}", source_meta.len(), modified.0, modified.1)
+        };
+        let stamp_path = cache
+            .join("elsmith")
+            .join("stdlib-meta")
+            .join(&self.key)
+            .join(&relative);
         let target = self.stdlib_dir(cache).join(relative);
-        if target.is_file() {
+        if target.is_file()
+            && fs::read_to_string(&stamp_path)
+                .ok()
+                .is_some_and(|saved| saved == source_stamp)
+        {
             return Ok(target);
         }
         let mut text = Vec::new();
-        flate2::read::GzDecoder::new(fs::File::open(source)?).read_to_end(&mut text)?;
+        flate2::read::GzDecoder::new(fs::File::open(source)?)
+            .take((MAX_LIBRARY_BYTES + 1) as u64)
+            .read_to_end(&mut text)?;
+        if text.len() > MAX_LIBRARY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Decompressed Emacs Lisp library exceeds the size limit",
+            ));
+        }
         write_atomic(&target, &text, 0o444)?;
+        let _ = write_atomic(&stamp_path, source_stamp.as_bytes(), 0o600);
         Ok(target)
     }
 }
@@ -1217,6 +1289,65 @@ mod tests {
         assert!(
             defs.iter()
                 .any(|d| d.name == "elc-demo" && d.space == Space::Feature)
+        );
+    }
+}
+
+#[cfg(test)]
+mod batch4_tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    #[test]
+    fn openable_rejects_oversized_gzip_and_refreshes_modified_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let lisp = dir.path().join("lisp");
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(&lisp).unwrap();
+        let gz_path = lisp.join("demo.el.gz");
+
+        let compress = |payload: &[u8]| {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(payload).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let catalog = Catalog::from_data(
+            PathBuf::from("/usr/bin/emacs"),
+            "key1".to_owned(),
+            dir.path().join("catalog.json"),
+            Extracted {
+                schema: SCHEMA,
+                version: "31.1".to_owned(),
+                lisp_directory: lisp.to_string_lossy().into_owned(),
+                data_directory: String::new(),
+                source_directory: None,
+                load_path: vec![lisp.to_string_lossy().into_owned()],
+                features: Vec::new(),
+                loaded_during_extraction: Vec::new(),
+                functions: Vec::new(),
+                variables: Vec::new(),
+            },
+        );
+
+        fs::write(&gz_path, compress(&vec![b'a'; MAX_LIBRARY_BYTES + 128])).unwrap();
+        let err = catalog.openable(&gz_path, &cache).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        fs::write(&gz_path, compress(b"(defun demo-v1 () 1)\n")).unwrap();
+        let extracted = catalog.openable(&gz_path, &cache).unwrap();
+        assert_eq!(
+            fs::read_to_string(&extracted).unwrap(),
+            "(defun demo-v1 () 1)\n"
+        );
+
+        fs::write(&gz_path, compress(b"(defun demo-v2 () 222)\n")).unwrap();
+        let refreshed = catalog.openable(&gz_path, &cache).unwrap();
+        assert_eq!(
+            fs::read_to_string(&refreshed).unwrap(),
+            "(defun demo-v2 () 222)\n"
         );
     }
 }
