@@ -423,3 +423,135 @@ fn deeply_nested_input_does_not_overflow() {
         "{report}"
     );
 }
+
+#[test]
+fn cli_help_fail_closed_config_size_limit_and_lexical_trust_removal() {
+    for sub in [
+        &["--help"][..],
+        &["server", "help"][..],
+        &["server", "run-server", "--help"][..],
+        &["check", "help"][..],
+        &["check", "check-file", "--help"][..],
+        &["catalog", "help"][..],
+        &["catalog", "build-catalog", "--help"][..],
+        &["catalog", "show-catalog", "--help"][..],
+        &["trust", "help"][..],
+        &["trust", "list-roots", "--help"][..],
+        &["trust", "add-root", "--help"][..],
+        &["trust", "remove-root", "--help"][..],
+    ] {
+        let out = binary().args(sub).output().unwrap();
+        assert!(out.status.success(), "{sub:?}");
+        let help = String::from_utf8_lossy(&out.stdout);
+        assert!(help.contains("Usage:"), "{sub:?}: {help}");
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = temp.path().join("cfg");
+    fs::create_dir_all(&cfg).unwrap();
+
+    // Relative ELSMITH_CONFIG_DIR on trust must return 254.
+    let rel = binary()
+        .args(["trust", "list-roots"])
+        .env("ELSMITH_CONFIG_DIR", "relative/cfg")
+        .output()
+        .unwrap();
+    assert_eq!(rel.status.code(), Some(254));
+
+    // Malformed trusted-roots.toml must return 254.
+    fs::write(cfg.join("trusted-roots.toml"), "not = [valid\n").unwrap();
+    let bad_trust = binary()
+        .args(["trust", "list-roots"])
+        .env("ELSMITH_CONFIG_DIR", &cfg)
+        .output()
+        .unwrap();
+    assert_eq!(bad_trust.status.code(), Some(254));
+    fs::remove_file(cfg.join("trusted-roots.toml")).unwrap();
+
+    // Malformed config.toml must fail closed with 254 instead of falling back to PATH.
+    fs::write(cfg.join("config.toml"), "emacs_path = [broken\n").unwrap();
+    let sample = temp.path().join("ok.el");
+    fs::write(&sample, "nil\n").unwrap();
+    let bad_cfg = binary()
+        .args(["check", "check-file", "--file"])
+        .arg(&sample)
+        .env("ELSMITH_CONFIG_DIR", &cfg)
+        .output()
+        .unwrap();
+    assert_eq!(bad_cfg.status.code(), Some(254));
+    fs::remove_file(cfg.join("config.toml")).unwrap();
+
+    // Oversized (> 4 MiB) and non-UTF-8 files must fail with 254 and name the file.
+    let huge = temp.path().join("huge.el");
+    fs::write(&huge, vec![b' '; 4 * 1024 * 1024 + 1]).unwrap();
+    let huge_out = binary()
+        .args(["check", "check-file", "--file"])
+        .arg(&huge)
+        .env("ELSMITH_CONFIG_DIR", &cfg)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert_eq!(huge_out.status.code(), Some(254));
+    let huge_err = String::from_utf8_lossy(&huge_out.stderr);
+    assert!(
+        huge_err.contains("huge.el") && huge_err.contains("4 MiB"),
+        "{huge_err}"
+    );
+
+    let non_utf8 = temp.path().join("latin1.el");
+    fs::write(&non_utf8, [0xff, 0xfe]).unwrap();
+    let utf8_out = binary()
+        .args(["check", "check-file", "--file"])
+        .arg(&non_utf8)
+        .env("ELSMITH_CONFIG_DIR", &cfg)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert_eq!(utf8_out.status.code(), Some(254));
+    let utf8_err = String::from_utf8_lossy(&utf8_out.stderr);
+    assert!(
+        utf8_err.contains("latin1.el") && utf8_err.contains("valid UTF-8"),
+        "{utf8_err}"
+    );
+
+    // Lexical normalization in remove-root removes a deleted directory passed with '..' segments.
+    let root = temp.path().join("workspace-dir");
+    fs::create_dir_all(&root).unwrap();
+    let added = binary()
+        .args(["trust", "add-root", "--path"])
+        .arg(&root)
+        .env("ELSMITH_CONFIG_DIR", &cfg)
+        .output()
+        .unwrap();
+    assert!(added.status.success());
+    let parent_canon = fs::canonicalize(temp.path()).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    let dotted = parent_canon.join("sub/../workspace-dir/.");
+    let removed = binary()
+        .args(["trust", "remove-root", "--path"])
+        .arg(&dotted)
+        .env("ELSMITH_CONFIG_DIR", &cfg)
+        .output()
+        .unwrap();
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    let roots: Value = serde_json::from_slice(&removed.stdout).unwrap();
+    assert_eq!(roots["Roots"], json!([]));
+
+    // Removing an unlisted path must return 254 and point to `list-roots`.
+    let missing_remove = binary()
+        .args(["trust", "remove-root", "--path"])
+        .arg(&dotted)
+        .env("ELSMITH_CONFIG_DIR", &cfg)
+        .output()
+        .unwrap();
+    assert_eq!(missing_remove.status.code(), Some(254));
+    assert!(
+        String::from_utf8_lossy(&missing_remove.stderr).contains("list-roots"),
+        "{}",
+        String::from_utf8_lossy(&missing_remove.stderr)
+    );
+}

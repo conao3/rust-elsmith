@@ -1,7 +1,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -12,6 +12,8 @@ use elsmith::project::{DiagnosticFilter, UserConfig};
 use elsmith::{elisp_header, lsp, trust};
 use serde_json::{Value, json};
 
+const MAX_CHECK_FILE_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Parser)]
 #[command(
     version,
@@ -20,8 +22,10 @@ use serde_json::{Value, json};
     disable_help_subcommand = true
 )]
 struct Cli {
+    /// Format CLI reports as JSON, tab-separated text, or an ASCII table.
     #[arg(long, global = true, value_enum, default_value_t = Output::Json)]
     output: Output,
+    /// Write server diagnostic logs to standard error when --log-file is not set.
     #[arg(long, global = true)]
     debug: bool,
     #[command(subcommand)]
@@ -30,19 +34,26 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Output {
+    /// Pretty-printed JSON object.
     Json,
+    /// Tab-separated key-value lines.
     Text,
+    /// Aligned ASCII table.
     Table,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run the stdio language server.
     #[command(subcommand)]
     Server(Server),
+    /// Run static checks on Emacs Lisp files.
     #[command(subcommand)]
     Check(Check),
+    /// Build or inspect the cached Emacs symbol catalog.
     #[command(subcommand)]
     Catalog(CatalogCommand),
+    /// View or modify trusted workspace roots.
     #[command(subcommand)]
     Trust(Trust),
 }
@@ -50,13 +61,18 @@ enum Command {
 #[derive(Subcommand)]
 #[command(disable_help_subcommand = true)]
 enum CatalogCommand {
+    /// Extract or load the symbol catalog for an Emacs installation.
     BuildCatalog {
+        /// Absolute path to the Emacs executable.
         #[arg(long, value_name = "PATH")]
         emacs: Option<PathBuf>,
+        /// Rebuild the catalog even when a valid cache entry exists.
         #[arg(long)]
         force: bool,
     },
+    /// Display metadata for an existing cached Emacs catalog.
     ShowCatalog {
+        /// Absolute path to the Emacs executable.
         #[arg(long, value_name = "PATH")]
         emacs: Option<PathBuf>,
     },
@@ -65,9 +81,12 @@ enum CatalogCommand {
 #[derive(Subcommand)]
 #[command(disable_help_subcommand = true)]
 enum Server {
+    /// Start the LSP server over standard input and standard output.
     RunServer {
+        /// Absolute path to the Emacs executable.
         #[arg(long, value_name = "PATH")]
         emacs: Option<PathBuf>,
+        /// Append server logs to PATH.
         #[arg(long, value_name = "PATH")]
         log_file: Option<PathBuf>,
         /// Suppress a diagnostic code (repeatable), e.g. --disable missing-require.
@@ -79,10 +98,12 @@ enum Server {
 #[derive(Subcommand)]
 #[command(disable_help_subcommand = true)]
 enum Check {
+    /// Check a single Emacs Lisp source file and print a static diagnostic report.
     CheckFile {
         /// Read PATH, or use - for standard input.
         #[arg(long, value_name = "PATH")]
         file: PathBuf,
+        /// Absolute path to the Emacs executable used to locate a cached catalog.
         #[arg(long, value_name = "PATH")]
         emacs: Option<PathBuf>,
         /// Print the report and exit 1 if diagnostics meet this severity.
@@ -97,12 +118,17 @@ enum Check {
 #[derive(Subcommand)]
 #[command(disable_help_subcommand = true)]
 enum Trust {
+    /// List all canonical directories in the user trust allowlist.
     ListRoots,
+    /// Add a directory to the user trust allowlist.
     AddRoot {
+        /// Directory to add to the allowlist.
         #[arg(long, value_name = "DIR")]
         path: PathBuf,
     },
+    /// Remove a directory from the user trust allowlist.
     RemoveRoot {
+        /// Directory to remove from the allowlist.
         #[arg(long, value_name = "DIR")]
         path: PathBuf,
     },
@@ -110,7 +136,9 @@ enum Trust {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum CheckFailure {
+    /// Exit with status 1 when any error diagnostic is reported.
     Error,
+    /// Exit with status 1 when any warning or error diagnostic is reported.
     Warning,
 }
 
@@ -126,21 +154,55 @@ impl CheckFailure {
     }
 }
 
+fn read_checked_source(path: &Path) -> io::Result<String> {
+    let (label, mut bytes) = if path == Path::new("-") {
+        let mut buf = Vec::new();
+        io::stdin()
+            .lock()
+            .take((MAX_CHECK_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)?;
+        ("<stdin>".to_owned(), buf)
+    } else {
+        let label = path.display().to_string();
+        let meta = fs::metadata(path)?;
+        if meta.len() > MAX_CHECK_FILE_BYTES as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{label} exceeds the 4 MiB size limit"),
+            ));
+        }
+        let mut buf = Vec::new();
+        fs::File::open(path)?
+            .take((MAX_CHECK_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)?;
+        (label, buf)
+    };
+    if bytes.len() > MAX_CHECK_FILE_BYTES {
+        bytes.clear();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} exceeds the 4 MiB size limit"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} is not valid UTF-8"),
+        )
+    })
+}
+
 fn check_file(path: &Path, emacs: Option<&Path>, disable: &[String]) -> io::Result<Value> {
     let mut filter = DiagnosticFilter::default();
     filter
         .disable_strict(disable)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-    let text = if path == Path::new("-") {
-        io::read_to_string(io::stdin().lock())?
-    } else {
-        fs::read_to_string(path)?
-    };
+    let text = read_checked_source(path)?;
     let catalog = match locate(emacs) {
         Ok(path) => catalog::cache_dir()
             .ok()
             .and_then(|cache| Catalog::cached(&path, &cache).ok().flatten()),
-        Err(err) if emacs.is_some() => return Err(err),
+        Err(err) if emacs.is_some() || err.kind() != io::ErrorKind::NotFound => return Err(err),
         Err(_) => None,
     };
     Ok(json!({
@@ -177,11 +239,23 @@ fn summary(catalog: &Catalog, cache: &Path) -> Value {
     })
 }
 
+fn load_configured_emacs() -> io::Result<Option<PathBuf>> {
+    let dir = match trust::config_dir() {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let config =
+        UserConfig::load(&dir).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    Ok(config.emacs_path)
+}
+
 fn locate(emacs: Option<&Path>) -> io::Result<PathBuf> {
-    let configured = trust::config_dir()
-        .ok()
-        .and_then(|dir| UserConfig::load(&dir).ok())
-        .and_then(|config| config.emacs_path);
+    let configured = if emacs.is_some() {
+        None
+    } else {
+        load_configured_emacs()?
+    };
     catalog::locate_emacs(emacs, configured.as_deref(), &[])
 }
 
@@ -310,7 +384,7 @@ fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
         }
         Command::Catalog(command) => catalog_command(command).map_err(classify_cli_error)?,
         Command::Trust(action) => {
-            let dir = trust::config_dir().map_err(|err| (255, err))?;
+            let dir = trust::config_dir().map_err(classify_cli_error)?;
             let allowlist = match action {
                 Trust::ListRoots => trust::Allowlist::load(&dir),
                 Trust::AddRoot { path } => trust::Allowlist::add(&dir, &path),

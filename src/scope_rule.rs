@@ -202,6 +202,16 @@ pub fn resolve(
     proved::resolve_symbol(lexical, globals.to_vec(), chain.to_vec(), ns, name)
 }
 
+pub(crate) fn resolve_owned(
+    lexical: bool,
+    globals: Vec<String>,
+    chain: Vec<Entry>,
+    ns: Namespace,
+    name: &str,
+) -> Resolution {
+    proved::resolve_symbol(lexical, globals, chain, ns, name)
+}
+
 pub fn can_local_rename(
     lexical: bool,
     globals: &[String],

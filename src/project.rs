@@ -75,6 +75,8 @@ pub struct DiagnosticsConfig {
     pub enabled: Vec<String>,
     #[serde(flatten)]
     pub unknown: UnknownKeys,
+    #[serde(skip)]
+    pub(crate) type_notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -84,6 +86,9 @@ pub struct DiagnosticFilter {
 
 impl DiagnosticFilter {
     pub fn apply(&mut self, config: &DiagnosticsConfig, notes: &mut Vec<String>, origin: &str) {
+        for note in &config.type_notes {
+            notes.push(format!("{origin}: {note}"));
+        }
         for key in &config.unknown.0 {
             notes.push(format!(
                 "{origin}: diagnostics key `{key}` is ignored; expected `disabled` or `enabled`"
@@ -143,20 +148,36 @@ pub fn diagnostics_from_lsp_value(value: &Value) -> Option<DiagnosticsConfig> {
     let section = value
         .get("diagnostics")
         .or_else(|| value.pointer("/elsmith/diagnostics"))?;
-    let object = section.as_object()?;
-    let read_list = |key: &str| -> Vec<String> {
-        object
-            .get(key)
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default()
+    let Some(object) = section.as_object() else {
+        return Some(DiagnosticsConfig {
+            type_notes: vec!["`diagnostics` must be a JSON object and was ignored".to_owned()],
+            ..DiagnosticsConfig::default()
+        });
     };
+    let mut type_notes = Vec::new();
+    let mut read_list = |key: &str| -> Vec<String> {
+        let Some(raw) = object.get(key) else {
+            return Vec::new();
+        };
+        let Some(items) = raw.as_array() else {
+            type_notes.push(format!(
+                "`diagnostics.{key}` must be an array of strings and was ignored"
+            ));
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+            match item.as_str() {
+                Some(text) => out.push(text.to_owned()),
+                None => type_notes.push(format!(
+                    "`diagnostics.{key}[{idx}]` must be a string and was ignored"
+                )),
+            }
+        }
+        out
+    };
+    let disabled = read_list("disabled");
+    let enabled = read_list("enabled");
     let mut unknown: Vec<String> = object
         .keys()
         .filter(|key| !matches!(key.as_str(), "disabled" | "enabled"))
@@ -164,9 +185,10 @@ pub fn diagnostics_from_lsp_value(value: &Value) -> Option<DiagnosticsConfig> {
         .collect();
     unknown.sort();
     Some(DiagnosticsConfig {
-        disabled: read_list("disabled"),
-        enabled: read_list("enabled"),
+        disabled,
+        enabled,
         unknown: UnknownKeys(unknown),
+        type_notes,
     })
 }
 
@@ -778,6 +800,20 @@ mod tests {
             notes,
             vec![
                 "initializationOptions: diagnostics key `disable` is ignored; expected `disabled` or `enabled`"
+            ]
+        );
+
+        let mistyped = diagnostics_from_lsp_value(&json!({
+            "diagnostics": {"disabled": "arity", "enabled": ["checkdoc", 42]}
+        }))
+        .unwrap();
+        let mut mistyped_notes = Vec::new();
+        filter.apply(&mistyped, &mut mistyped_notes, "didChangeConfiguration");
+        assert_eq!(
+            mistyped_notes,
+            vec![
+                "didChangeConfiguration: `diagnostics.disabled` must be an array of strings and was ignored",
+                "didChangeConfiguration: `diagnostics.enabled[1]` must be a string and was ignored",
             ]
         );
     }

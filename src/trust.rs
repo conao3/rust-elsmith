@@ -9,6 +9,40 @@ use serde::{Deserialize, Serialize};
 
 type Roots = BTreeSet<PathBuf>;
 
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_)) | None
+                ) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_existing_prefix(normalized: &Path) -> Option<PathBuf> {
+    let mut current = normalized;
+    let mut tail = Vec::new();
+    while !current.exists() {
+        tail.push(current.file_name()?);
+        current = current.parent()?;
+    }
+    let mut base = current.canonicalize().ok()?;
+    for segment in tail.into_iter().rev() {
+        base.push(segment);
+    }
+    Some(base)
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Allowlist {
@@ -48,7 +82,8 @@ impl Allowlist {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => return Err(err),
         };
-        let allowlist: Self = toml::from_str(&source).map_err(io::Error::other)?;
+        let allowlist: Self = toml::from_str(&source)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         if allowlist.roots.iter().any(|root| !root.is_absolute()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -74,14 +109,30 @@ impl Allowlist {
     }
 
     pub fn remove(dir: &Path, path: &Path) -> io::Result<Self> {
-        let absolute = std::path::absolute(path)?;
+        let normalized = lexical_normalize(&std::path::absolute(path)?);
         let canonical = path.canonicalize().ok();
-        Self::edit(dir, |roots| {
-            if roots.remove(&absolute) {
-                return true;
-            }
-            canonical.is_some_and(|path| roots.remove(&path))
-        })
+        let resolved_parent = resolve_existing_prefix(&normalized);
+        let mut removed = false;
+        let allowlist = Self::edit(dir, |roots| {
+            removed = roots.remove(&normalized)
+                || canonical
+                    .as_ref()
+                    .is_some_and(|candidate| roots.remove(candidate))
+                || resolved_parent
+                    .as_ref()
+                    .is_some_and(|candidate| roots.remove(candidate));
+            removed
+        })?;
+        if !removed {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "{} is not in the trusted roots; run `elsmith trust list-roots` to inspect entries",
+                    normalized.display()
+                ),
+            ));
+        }
+        Ok(allowlist)
     }
 
     fn edit(dir: &Path, edit: impl FnOnce(&mut Roots) -> bool) -> io::Result<Self> {
@@ -100,6 +151,9 @@ impl Allowlist {
             file.write_all(contents.as_bytes())?;
             file.as_file().sync_all()?;
             file.persist(dir.join("trusted-roots.toml"))?;
+            if let Ok(parent) = fs::File::open(dir) {
+                let _ = parent.sync_all();
+            }
         }
         Ok(allowlist)
     }

@@ -504,10 +504,10 @@ impl<'a> Walker<'a> {
             && let Some(ns) = lean_namespace(space)
         {
             self.record_site(space, &name);
-            let resolution = scope_rule::resolve(
+            let resolution = scope_rule::resolve_owned(
                 self.lexical,
-                &self.globals(&name),
-                &self.lean_chain(),
+                self.globals(&name),
+                self.lean_chain(),
                 ns,
                 &name,
             );
@@ -539,10 +539,10 @@ impl<'a> Walker<'a> {
         let ns = lean_namespace(space).expect("binders are values or functions");
         let entry = scope_rule::binder(ns, &name, id);
         self.chain.push(entry);
-        let resolution = scope_rule::resolve(
+        let resolution = scope_rule::resolve_owned(
             self.lexical,
-            &self.globals(&name),
-            &self.lean_chain(),
+            self.globals(&name),
+            self.lean_chain(),
             ns,
             &name,
         );
