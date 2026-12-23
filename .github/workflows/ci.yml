@@ -25,6 +25,10 @@ jobs:
           fi
           gh actions-lock --verify
       - uses: cachix/install-nix-action@v32.1.1
+      - uses: nix-community/cache-nix-action@v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix', 'Cargo.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
       - run: nix develop --command make --jobs --output-sync=target check
       - run: nix build
       - run: ./result/bin/elsmith --version
