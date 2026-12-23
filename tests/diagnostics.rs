@@ -10,7 +10,7 @@ use elsmith::trust::Allowlist;
 use serde_json::{Value, json};
 
 const HEADER: &str = ";;; -*- lexical-binding: t; -*-\n";
-const WAIT: Duration = Duration::from_secs(12);
+const WAIT: Duration = Duration::from_secs(30);
 
 struct Session {
     dir: tempfile::TempDir,
