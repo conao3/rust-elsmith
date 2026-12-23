@@ -135,12 +135,12 @@ impl Server<'_> {
         self.diagnostics
             .docs
             .insert(uri.to_owned(), DocumentReport::new(epoch));
-        self.dependencies_changed();
+        self.bump_dependencies(None);
     }
 
     pub(super) fn diagnostic_change(&mut self, uri: &str) {
         self.diagnostics.saved.remove(uri);
-        self.dependencies_changed();
+        self.bump_dependencies(Some(uri));
     }
 
     pub(super) fn diagnostic_save(&mut self, uri: &str) {
@@ -188,10 +188,21 @@ impl Server<'_> {
         }
     }
 
-    pub(super) fn dependencies_changed(&mut self) {
+    fn bump_dependencies(&mut self, changed_uri: Option<&str>) {
         self.diagnostics.dependency += 1;
-        self.invalidate_diagnostics();
+        self.invalidate_diagnostics_for(changed_uri);
+    }
+
+    pub(super) fn dependencies_changed(&mut self) {
+        self.bump_dependencies(None);
         self.refresh_diagnostics();
+    }
+
+    pub(super) fn shutdown_diagnostics(&mut self) {
+        self.diagnostics.refresh_pending = None;
+        self.diagnostics.refresh_dirty = false;
+        self.outbox
+            .retain(|message| !(message.get("id").is_some() && message.get("method").is_some()));
     }
 
     pub(super) fn diagnostic_config_changed(&mut self) {
@@ -202,9 +213,13 @@ impl Server<'_> {
     }
 
     fn invalidate_diagnostics(&mut self) {
+        self.invalidate_diagnostics_for(None);
+    }
+
+    fn invalidate_diagnostics_for(&mut self, changed_uri: Option<&str>) {
         self.diagnostics.expansion_cache.clear();
         self.stop_oracle(CHANGED);
-        self.update_static_diagnostics();
+        self.update_static_diagnostics_for(changed_uri);
     }
 
     fn generation(&self, uri: &str) -> Option<Generation> {
@@ -220,6 +235,10 @@ impl Server<'_> {
     }
 
     pub(super) fn update_static_diagnostics(&mut self) {
+        self.update_static_diagnostics_for(None);
+    }
+
+    fn update_static_diagnostics_for(&mut self, changed_uri: Option<&str>) {
         let mut uris: Vec<_> = self.diagnostics.docs.keys().cloned().collect();
         uris.sort();
         for uri in uris {
@@ -255,7 +274,7 @@ impl Server<'_> {
             if visible_change || report.result_id == 0 {
                 report.result_id = id;
                 self.publish_diagnostics(&uri);
-                if visible_change {
+                if visible_change && changed_uri != Some(uri.as_str()) {
                     self.refresh_diagnostics();
                 }
             }

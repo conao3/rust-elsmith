@@ -563,6 +563,7 @@ impl<'a> Server<'a> {
         }
         match method {
             "shutdown" if empty_params(&params) && self.enter(Event::Shutdown) => {
+                self.shutdown_diagnostics();
                 self.stop_oracle((-32800, "The server has shut down"));
                 Ok(Value::Null)
             }
@@ -1298,6 +1299,78 @@ mod tests {
                 .count(),
             3,
             "{logged}"
+        );
+    }
+
+    #[test]
+    fn unchanged_did_change_does_not_refresh_and_shutdown_drops_queued_server_requests() {
+        let mut log = io::sink();
+        let mut server = Server::new(&mut log, Options::default());
+        server.config_dir = None;
+        let _ = server
+            .initialize(json!({
+                "capabilities": {
+                    "workspace": {"diagnostics": {"refreshSupport": true}},
+                    "textDocument": {"diagnostic": {}}
+                }
+            }))
+            .unwrap();
+        server.enter(Event::Initialized);
+        server.catalog = Loader::Ready(None);
+        server.workspace = Loader::Ready(Workspace::build(Vec::new(), false));
+
+        let uri = "file:///demo.el";
+        server.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "emacs-lisp",
+                    "version": 1,
+                    "text": ";;; demo.el --- Demo -*- lexical-binding: t; -*-\n(defun demo (x)\n(let ((unused nil))\nx))\n"
+                }
+            }),
+        );
+        let refresh_id = server
+            .outbox
+            .drain(..)
+            .find(|message| message["method"] == "workspace/diagnostic/refresh")
+            .and_then(|message| message["id"].as_str().map(str::to_owned))
+            .expect("didOpen with diagnostics must request refresh");
+        // Acknowledge the initial refresh so a later refresh would be observable.
+        assert!(server.diagnostic_response(&refresh_id, true));
+
+        // Pure whitespace formatting preserves diagnostics and must not trigger refresh.
+        server.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": {"uri": uri, "version": 2},
+                "contentChanges": [{
+                    "text": ";;; demo.el --- Demo -*- lexical-binding: t; -*-\n(defun demo (x)\n  (let ((unused nil))\n    x))\n"
+                }]
+            }),
+        );
+        assert!(
+            server.outbox.is_empty(),
+            "unexpected outbox after unchanged didChange: {:?}",
+            server.outbox
+        );
+
+        // A queued server-to-client request must be dropped before replying to shutdown.
+        server.refresh_diagnostics();
+        assert_eq!(server.outbox.len(), 1);
+        let Dispatch::Reply(response) = server.dispatch(json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "shutdown"
+        })) else {
+            panic!("shutdown must reply");
+        };
+        assert_eq!(response["result"], Value::Null);
+        assert!(
+            server.outbox.is_empty(),
+            "shutdown must drop queued server requests: {:?}",
+            server.outbox
         );
     }
 }
