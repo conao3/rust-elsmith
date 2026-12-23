@@ -1,8 +1,10 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -32,6 +34,29 @@ fn emacs() -> Option<PathBuf> {
         .find(|path| path.is_absolute() && path.is_file())
 }
 
+/// The cache file name and contents of the catalog of the system Emacs, extracted once per run.
+fn catalog() -> &'static (OsString, Vec<u8>) {
+    static CATALOG: OnceLock<(OsString, Vec<u8>)> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let cache = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_elsmith"))
+            .args(["catalog", "build-catalog", "--emacs"])
+            .arg(emacs().unwrap())
+            .env("ELSMITH_CONFIG_DIR", cache.path().join("config"))
+            .env("XDG_CACHE_HOME", cache.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let file = PathBuf::from(report["CacheFile"].as_str().unwrap());
+        (file.file_name().unwrap().into(), fs::read(&file).unwrap())
+    })
+}
+
 impl Session {
     fn start(capabilities: Value, trusted: bool, emacs: Option<&Path>) -> Self {
         Self::start_with_args(capabilities, trusted, emacs, &[])
@@ -53,6 +78,11 @@ impl Session {
         let mut command = Command::new(env!("CARGO_BIN_EXE_elsmith"));
         command.args(["server", "run-server", "--debug"]).args(args);
         if let Some(emacs) = emacs {
+            // The server ignores the seeded file when `emacs` is a wrapper script.
+            let (name, contents) = catalog();
+            let seeded = dir.path().join("cache/elsmith/catalog");
+            fs::create_dir_all(&seeded).unwrap();
+            fs::write(seeded.join(name), contents).unwrap();
             command.arg("--emacs").arg(emacs);
         } else {
             command.env("PATH", "");
@@ -582,7 +612,7 @@ struct DelayedEmacs {
 
 #[cfg(target_os = "linux")]
 impl DelayedEmacs {
-    fn new(emacs: &Path) -> Self {
+    fn new() -> Self {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let script = temp.path().join("emacs");
@@ -594,6 +624,9 @@ impl DelayedEmacs {
                 .unwrap()
         };
         let marker = temp.path().join("spawned");
+        let extracted = temp.path().join("catalog.json");
+        let stored: Value = serde_json::from_slice(&catalog().1).unwrap();
+        fs::write(&extracted, stored["catalog"].to_string()).unwrap();
         let result = json!({
             "byteCompile": [{"source": "elsmith-bytecomp", "start": 0, "severity": 2, "message": "delayed result"}],
             "checkdoc": [], "packageLint": {"status": "missing", "findings": []}
@@ -601,13 +634,14 @@ impl DelayedEmacs {
         fs::write(
             &script,
             format!(
-                "#!{shell}\nif [ \"$4\" != ./pass.el ]; then exec '{emacs}' \"$@\"; fi\n\
+                "#!{shell}\nif [ \"$4\" != ./pass.el ]; then exec '{cat}' '{extracted}' > catalog.json; fi\n\
              '{sleep}' 120 &\nchild=$!\n\
              printf '%s %s\\n' \"$$\" \"$child\" >> '{marker}'\n\
              printf '%s' '{result}' > result.json\n\
              wait \"$child\"\n",
                 shell = tool("sh").display(),
-                emacs = emacs.display(),
+                cat = tool("cat").display(),
+                extracted = extracted.display(),
                 sleep = tool("sleep").display(),
                 marker = marker.display(),
             ),
@@ -656,10 +690,10 @@ fn start_delayed(wire: &mut Session, file: &Path, oracle: &DelayedEmacs) -> Vec<
 #[cfg(target_os = "linux")]
 #[test]
 fn delayed_jobs_are_killed_on_change_reopen_revocation_and_parent_exit() {
-    let Some(emacs) = emacs() else {
+    if emacs().is_none() {
         return;
-    };
-    let fake = DelayedEmacs::new(&emacs);
+    }
+    let fake = DelayedEmacs::new();
     let mut wire = Session::start(
         json!({
             "window": {"workDoneProgress": true},
@@ -704,10 +738,10 @@ fn delayed_jobs_are_killed_on_change_reopen_revocation_and_parent_exit() {
 #[cfg(target_os = "linux")]
 #[test]
 fn jobs_defer_for_dirty_siblings_and_untrusted_workspaces_never_spawn_them() {
-    let Some(emacs) = emacs() else {
+    if emacs().is_none() {
         return;
-    };
-    let fake = DelayedEmacs::new(&emacs);
+    }
+    let fake = DelayedEmacs::new();
     let capabilities = json!({"window": {"workDoneProgress": true}});
     {
         let mut wire = Session::start(capabilities.clone(), false, Some(&fake.emacs));
@@ -821,10 +855,10 @@ fn static_symbol_diagnostics_offer_a_require_only_for_a_resolved_provider() {
 #[cfg(target_os = "linux")]
 #[test]
 fn timeout_and_shutdown_reap_the_emacs_process_group() {
-    let Some(emacs) = emacs() else {
+    if emacs().is_none() {
         return;
-    };
-    let fake = DelayedEmacs::new(&emacs);
+    }
+    let fake = DelayedEmacs::new();
     let mut wire = Session::start(
         json!({"window": {"workDoneProgress": true}}),
         true,

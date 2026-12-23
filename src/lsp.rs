@@ -1156,6 +1156,7 @@ mod tests {
         let mut log = io::sink();
         let mut server = Server::new(&mut log, Options::default());
         server.config_dir = Some(config_dir.path().to_owned());
+        server.cache_dir = None;
         server.workspaces = vec![root.clone()];
         server.enter(Event::Initialize);
         server.enter(Event::Initialized);

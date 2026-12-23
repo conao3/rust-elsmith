@@ -3,6 +3,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use elsmith::analysis;
 use elsmith::syntax::{Coding, Tree};
@@ -135,6 +137,76 @@ fn recovery(text: &str, random: &mut Random) {
     );
 }
 
+#[derive(Default)]
+struct FileCheck {
+    bytes: usize,
+    forms: usize,
+    errors: usize,
+    lossless: bool,
+    raw: bool,
+    definitions: usize,
+    occurrences: usize,
+    binders: usize,
+    edits: usize,
+    resumed: usize,
+}
+
+fn check_file(index: usize, path: &Path) -> FileCheck {
+    let source = contents(path);
+    let tree = Tree::parse(&source);
+    let mut check = FileCheck {
+        bytes: source.len(),
+        forms: tree.forms(),
+        errors: tree.errors(),
+        lossless: tree.reconstruct(&source) == source,
+        ..FileCheck::default()
+    };
+    match std::str::from_utf8(&source) {
+        Ok(text) if tree.coding == Coding::Utf8 => {
+            let result = analysis::analyze(text, &tree);
+            check.definitions = result.definitions.len();
+            check.occurrences = result.occurrences.len();
+            check.binders = result.binders.len();
+            if index.is_multiple_of(4) {
+                // The seed depends only on the file, so edits do not vary with thread scheduling.
+                let mut random = Random(0x5eed + index as u64);
+                (check.edits, check.resumed) = edit_rounds(text, &mut random, 6);
+                recovery(text, &mut random);
+            }
+        }
+        _ => check.raw = true,
+    }
+    check
+}
+
+/// Checks every file on all available cores and returns the results in input order.
+fn check_files(paths: &[PathBuf]) -> Vec<FileCheck> {
+    let next = AtomicUsize::new(0);
+    let workers = thread::available_parallelism().map_or(1, usize::from);
+    let mut checks: Vec<_> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut checks = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = paths.get(index) else {
+                            return checks;
+                        };
+                        checks.push((index, check_file(index, path)));
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    checks.sort_by_key(|(index, _)| *index);
+    checks.into_iter().map(|(_, check)| check).collect()
+}
+
 #[test]
 fn fixtures_reparse_incrementally_like_a_full_parse() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
@@ -167,60 +239,42 @@ fn emacs_lisp_corpus() {
     files(&fixtures, &mut fixture_paths);
     let corpus_files = paths.len();
     paths.extend(fixture_paths);
-    let expected = emacs_form_counts(&paths);
+    let (expected, checks) = thread::scope(|scope| {
+        let expected = scope.spawn(|| emacs_form_counts(&paths));
+        let checks = check_files(&paths);
+        (expected.join().unwrap(), checks)
+    });
     assert_eq!(expected.len(), paths.len());
-    let mut random = Random(0x5eed);
     let mut stats = BTreeMap::new();
-    let (mut bytes, mut forms, mut errors, mut raw, mut edits, mut resumed) = (0, 0, 0, 0, 0, 0);
-    let (mut definitions, mut occurrences, mut binders) = (0, 0, 0);
-    let mut lossless = 0;
-    let mut mismatches = Vec::new();
-    for (index, (path, emacs)) in paths.iter().zip(&expected).enumerate() {
-        let source = contents(path);
-        let tree = Tree::parse(&source);
-        bytes += source.len();
-        forms += tree.forms();
-        errors += tree.errors();
-        if tree.reconstruct(&source) == source {
-            lossless += 1;
-        }
-        if tree.errors() > 0 || emacs != &tree.forms().to_string() {
-            mismatches.push(format!(
+    let sum = |count: fn(&FileCheck) -> usize| checks.iter().map(count).sum::<usize>();
+    let lossless = sum(|check| usize::from(check.lossless));
+    let mismatches: Vec<_> = paths
+        .iter()
+        .zip(&expected)
+        .zip(&checks)
+        .filter(|((_, emacs), check)| check.errors > 0 || **emacs != check.forms.to_string())
+        .map(|((path, emacs), check)| {
+            format!(
                 "{}: elsmith {} forms, {} errors; emacs {emacs}",
                 path.display(),
-                tree.forms(),
-                tree.errors()
-            ));
-        }
-        match std::str::from_utf8(&source) {
-            Ok(text) if tree.coding == Coding::Utf8 => {
-                let result = analysis::analyze(text, &tree);
-                definitions += result.definitions.len();
-                occurrences += result.occurrences.len();
-                binders += result.binders.len();
-                if index % 4 == 0 {
-                    let (count, resumes) = edit_rounds(text, &mut random, 6);
-                    edits += count;
-                    resumed += resumes;
-                    recovery(text, &mut random);
-                }
-            }
-            _ => raw += 1,
-        }
-    }
+                check.forms,
+                check.errors
+            )
+        })
+        .collect();
     stats.insert("Files", json!(paths.len()));
     stats.insert("EmacsLispFiles", json!(corpus_files));
-    stats.insert("Bytes", json!(bytes));
-    stats.insert("Forms", json!(forms));
-    stats.insert("ErrorNodes", json!(errors));
+    stats.insert("Bytes", json!(sum(|check| check.bytes)));
+    stats.insert("Forms", json!(sum(|check| check.forms)));
+    stats.insert("ErrorNodes", json!(sum(|check| check.errors)));
     stats.insert("Lossless", json!(lossless));
-    stats.insert("RawTextFiles", json!(raw));
+    stats.insert("RawTextFiles", json!(sum(|check| usize::from(check.raw))));
     stats.insert("FormCountMismatches", json!(mismatches.len()));
-    stats.insert("IncrementalEdits", json!(edits));
-    stats.insert("IncrementalResumed", json!(resumed));
-    stats.insert("Definitions", json!(definitions));
-    stats.insert("Occurrences", json!(occurrences));
-    stats.insert("LocalBinders", json!(binders));
+    stats.insert("IncrementalEdits", json!(sum(|check| check.edits)));
+    stats.insert("IncrementalResumed", json!(sum(|check| check.resumed)));
+    stats.insert("Definitions", json!(sum(|check| check.definitions)));
+    stats.insert("Occurrences", json!(sum(|check| check.occurrences)));
+    stats.insert("LocalBinders", json!(sum(|check| check.binders)));
     let report = serde_json::to_string_pretty(&stats).unwrap();
     println!("{report}");
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("test-out");
