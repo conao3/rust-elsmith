@@ -1356,7 +1356,7 @@ mod tests {
             server.outbox
         );
 
-        // A queued server-to-client request must be dropped before replying to shutdown.
+        // A queued unsent server-to-client request must be dropped before replying to shutdown.
         server.refresh_diagnostics();
         assert_eq!(server.outbox.len(), 1);
         let Dispatch::Reply(response) = server.dispatch(json!({
@@ -1372,5 +1372,41 @@ mod tests {
             "shutdown must drop queued server requests: {:?}",
             server.outbox
         );
+
+        // An already-sent refresh response arriving after shutdown must still be accepted cleanly.
+        let mut server2 = Server::new(&mut log, Options::default());
+        server2.config_dir = None;
+        let _ = server2
+            .initialize(json!({
+                "capabilities": {
+                    "workspace": {"diagnostics": {"refreshSupport": true}},
+                    "textDocument": {"diagnostic": {}}
+                }
+            }))
+            .unwrap();
+        server2.enter(Event::Initialized);
+        server2.refresh_diagnostics();
+        let inflight_id = server2
+            .outbox
+            .drain(..)
+            .next()
+            .and_then(|message| message["id"].as_str().map(str::to_owned))
+            .expect("refresh must be queued");
+        let Dispatch::Reply(shutdown_reply) = server2.dispatch(json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "shutdown"
+        })) else {
+            panic!("shutdown must reply");
+        };
+        assert_eq!(shutdown_reply["result"], Value::Null);
+        assert!(matches!(
+            server2.dispatch(json!({
+                "jsonrpc": "2.0",
+                "id": inflight_id,
+                "result": null
+            })),
+            Dispatch::Continue
+        ));
     }
 }

@@ -199,10 +199,22 @@ impl Server<'_> {
     }
 
     pub(super) fn shutdown_diagnostics(&mut self) {
-        self.diagnostics.refresh_pending = None;
         self.diagnostics.refresh_dirty = false;
-        self.outbox
-            .retain(|message| !(message.get("id").is_some() && message.get("method").is_some()));
+        let pending_id = self.diagnostics.refresh_pending.clone();
+        let mut dropped_pending = false;
+        self.outbox.retain(|message| {
+            let is_server_request = message.get("id").is_some() && message.get("method").is_some();
+            if is_server_request
+                && pending_id.is_some()
+                && message.get("id").and_then(Value::as_str) == pending_id.as_deref()
+            {
+                dropped_pending = true;
+            }
+            !is_server_request
+        });
+        if dropped_pending {
+            self.diagnostics.refresh_pending = None;
+        }
     }
 
     pub(super) fn diagnostic_config_changed(&mut self) {
