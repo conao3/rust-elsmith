@@ -475,7 +475,9 @@ impl<'a> Server<'a> {
             for note in notes {
                 let _ = writeln!(self.log, "{note}");
             }
-            self.init_diagnostics = Some(config);
+            if !config.ignored {
+                self.init_diagnostics = Some(config);
+            }
         }
         self.refresh_trust();
         self.client = capabilities.clone();
@@ -825,7 +827,9 @@ impl<'a> Server<'a> {
                     for note in notes {
                         let _ = writeln!(self.log, "{note}");
                     }
-                    self.client_diagnostics = Some(config);
+                    if !config.ignored {
+                        self.client_diagnostics = Some(config);
+                    }
                 }
                 self.diagnostic_config_changed();
             }
@@ -1215,5 +1219,85 @@ mod tests {
         };
         assert_eq!(ok["id"], json!(large_id + 1));
         assert_eq!(ok["result"], Value::Null);
+    }
+
+    #[test]
+    fn non_object_lsp_diagnostics_logs_warning_without_clearing_existing_settings() {
+        let mut init_log = Vec::new();
+        {
+            let mut server = Server::new(&mut init_log, Options::default());
+            server.config_dir = None;
+            let _ = server
+                .initialize(json!({
+                    "capabilities": {},
+                    "initializationOptions": {"diagnostics": "bad"}
+                }))
+                .unwrap();
+            assert!(server.init_diagnostics.is_none());
+        }
+        let init_logged = String::from_utf8(init_log).unwrap();
+        assert!(
+            init_logged.contains(
+                "initializationOptions: `diagnostics` must be a JSON object and was ignored"
+            ),
+            "{init_logged}"
+        );
+
+        let mut log = Vec::new();
+        {
+            let mut server = Server::new(&mut log, Options::default());
+            server.config_dir = None;
+            server.enter(Event::Initialize);
+            server.enter(Event::Initialized);
+            server.catalog = Loader::Ready(None);
+            server.workspace = Loader::Ready(Workspace::build(Vec::new(), false));
+
+            server.notify(
+                "workspace/didChangeConfiguration",
+                json!({"settings": {"diagnostics": {"disabled": ["unused-local"]}}}),
+            );
+            assert_eq!(
+                server
+                    .client_diagnostics
+                    .as_ref()
+                    .map(|cfg| cfg.disabled.as_slice()),
+                Some(&["unused-local".to_owned()][..])
+            );
+            assert!(
+                server
+                    .diagnostic_filter("file:///demo.el")
+                    .is_disabled("unused-local")
+            );
+
+            for bad in [
+                json!({"settings": {"diagnostics": "bad"}}),
+                json!({"settings": {"diagnostics": null}}),
+                json!({"settings": {"elsmith": {"diagnostics": false}}}),
+            ] {
+                server.notify("workspace/didChangeConfiguration", bad);
+                assert_eq!(
+                    server
+                        .client_diagnostics
+                        .as_ref()
+                        .map(|cfg| cfg.disabled.as_slice()),
+                    Some(&["unused-local".to_owned()][..])
+                );
+                assert!(
+                    server
+                        .diagnostic_filter("file:///demo.el")
+                        .is_disabled("unused-local")
+                );
+            }
+        }
+        let logged = String::from_utf8(log).unwrap();
+        assert_eq!(
+            logged
+                .matches(
+                    "workspace/didChangeConfiguration: `diagnostics` must be a JSON object and was ignored"
+                )
+                .count(),
+            3,
+            "{logged}"
+        );
     }
 }

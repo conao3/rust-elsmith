@@ -77,6 +77,8 @@ pub struct DiagnosticsConfig {
     pub unknown: UnknownKeys,
     #[serde(skip)]
     pub(crate) type_notes: Vec<String>,
+    #[serde(skip)]
+    pub(crate) ignored: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -151,6 +153,7 @@ pub fn diagnostics_from_lsp_value(value: &Value) -> Option<DiagnosticsConfig> {
     let Some(object) = section.as_object() else {
         return Some(DiagnosticsConfig {
             type_notes: vec!["`diagnostics` must be a JSON object and was ignored".to_owned()],
+            ignored: true,
             ..DiagnosticsConfig::default()
         });
     };
@@ -189,6 +192,7 @@ pub fn diagnostics_from_lsp_value(value: &Value) -> Option<DiagnosticsConfig> {
         enabled,
         unknown: UnknownKeys(unknown),
         type_notes,
+        ignored: false,
     })
 }
 
@@ -807,6 +811,7 @@ mod tests {
             "diagnostics": {"disabled": "arity", "enabled": ["checkdoc", 42]}
         }))
         .unwrap();
+        assert!(!mistyped.ignored);
         let mut mistyped_notes = Vec::new();
         filter.apply(&mistyped, &mut mistyped_notes, "didChangeConfiguration");
         assert_eq!(
@@ -816,6 +821,21 @@ mod tests {
                 "didChangeConfiguration: `diagnostics.enabled[1]` must be a string and was ignored",
             ]
         );
+
+        for invalid in [
+            json!({"diagnostics": "bad"}),
+            json!({"diagnostics": null}),
+            json!({"elsmith": {"diagnostics": 42}}),
+        ] {
+            let non_object = diagnostics_from_lsp_value(&invalid).unwrap();
+            assert!(non_object.ignored);
+            let mut non_object_notes = Vec::new();
+            filter.apply(&non_object, &mut non_object_notes, "didChangeConfiguration");
+            assert_eq!(
+                non_object_notes,
+                vec!["didChangeConfiguration: `diagnostics` must be a JSON object and was ignored"]
+            );
+        }
     }
 
     #[test]

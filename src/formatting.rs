@@ -488,3 +488,103 @@ pub(crate) fn edits(
     }
     Some(json!(result))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::Documents;
+
+    fn apply_edits(text: &str, edits: &Value) -> String {
+        let lines = Lines::new(text, Encoding::Utf16);
+        let mut spans: Vec<(usize, usize, &str)> = edits
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|edit| {
+                let range: Range = serde_json::from_value(edit["range"].clone()).unwrap();
+                let start = lines.offset(range.start).unwrap();
+                let end = lines.offset(range.end).unwrap();
+                (start, end, edit["newText"].as_str().unwrap())
+            })
+            .collect();
+        spans.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let mut out = text.to_owned();
+        for (start, end, replacement) in spans {
+            out.replace_range(start..end, replacement);
+        }
+        out
+    }
+
+    #[test]
+    fn indentation_specs_and_formatting_respect_shorthands_and_inhibit_prefix() {
+        let text = ";;; -*- lexical-binding: t -*-\n\
+(defmacro d-with (ctx &rest body)\n\
+  (declare (indent 1))\n\
+  (cons 'progn body))\n\
+(defmacro #_d-with (a b &rest body)\n\
+  (declare (indent 2))\n\
+  (list a b body))\n\
+(put 'd-put-block 'lisp-indent-function 1)\n\
+(put '#_d-put-block 'lisp-indent-function 0)\n\
+(defun d-run (ctx a b)\n\
+(d-with ctx\n\
+(foo))\n\
+(#_d-with a\n\
+b\n\
+(bar))\n\
+(d-put-block ctx\n\
+(baz))\n\
+(#_d-put-block\n\
+(qux)))\n\
+;; Local Variables:\n\
+;; read-symbol-shorthands: ((\"d-\" . \"my-\"))\n\
+;; End:\n";
+        let tree = Tree::parse_str(text);
+        let extracted: HashMap<String, Indent> =
+            extract_indentation_specs(text, &tree).into_iter().collect();
+        assert_eq!(extracted.get("my-with"), Some(&Indent::Arguments(1)));
+        assert_eq!(extracted.get("d-with"), Some(&Indent::Arguments(2)));
+        assert_eq!(extracted.get("my-put-block"), Some(&Indent::Arguments(1)));
+        assert_eq!(extracted.get("d-put-block"), Some(&Indent::Arguments(0)));
+
+        let mut docs = Documents::default();
+        let uri = "file:///fmt-shorthands.el";
+        docs.open(json!({
+            "textDocument": {"uri": uri, "languageId": "emacs-lisp", "version": 1, "text": text}
+        }));
+        let world = World {
+            documents: &docs,
+            workspace: None,
+            catalog: None,
+            cache: None,
+            encoding: Encoding::Utf16,
+            client: &Value::Null,
+        };
+        let result = edits(
+            &world,
+            world.view(uri).unwrap(),
+            Encoding::Utf16,
+            Options {
+                tab_size: 8,
+                insert_spaces: true,
+            },
+            Selection::Document,
+        )
+        .unwrap();
+        let formatted = apply_edits(text, &result);
+        let expected_body = [
+            "(defun d-run (ctx a b)",
+            "  (d-with ctx",
+            "    (foo))",
+            "  (#_d-with a",
+            "      b",
+            "    (bar))",
+            "  (d-put-block ctx",
+            "    (baz))",
+            "  (#_d-put-block",
+            "    (qux)))",
+        ]
+        .join("\n");
+        assert!(formatted.contains(&expected_body), "{formatted}");
+    }
+}

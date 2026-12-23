@@ -362,4 +362,37 @@ mod tests {
             .collect();
         assert_eq!(extras, pinned);
     }
+
+    #[test]
+    fn roles_resolve_shorthands_and_inhibit_prefix_for_calls_and_modeled_heads() {
+        let text = ";;; -*- lexical-binding: t -*-\n\
+                    (defun d-run (x)\n\
+                      (d-fn x)\n\
+                      (#_d-fn x)\n\
+                      (wl-let ((a x)) a)\n\
+                      (#_when-let ((b x)) b)\n\
+                      (when-let x))\n\
+                    ;; Local Variables:\n\
+                    ;; read-symbol-shorthands: ((\"d-\" . \"my-\") (\"wl-\" . \"when-\") (\"when-\" . \"custom-when-\"))\n\
+                    ;; End:\n";
+        let tree = Tree::parse_str(text);
+        let analysis = analyze(text, &tree);
+        let heads = Heads(HashMap::from([
+            ("my-fn".to_owned(), Kind::Function),
+            ("d-fn".to_owned(), Kind::Macro),
+            ("when-let".to_owned(), Kind::Macro),
+            ("custom-when-let".to_owned(), Kind::Function),
+        ]));
+        let tokens = roles(text, &analysis, &heads);
+        let lookup = |needle: &str| -> (&str, &str) {
+            let start = text.find(needle).unwrap() + 1;
+            let tok = tokens.iter().find(|token| token.start == start).unwrap();
+            (tok.role, tok.name.as_str())
+        };
+        assert_eq!(lookup("(d-fn x)"), ("function", "my-fn"));
+        assert_eq!(lookup("(#_d-fn x)"), ("macro", "d-fn"));
+        assert_eq!(lookup("(wl-let "), ("macro", "when-let"));
+        assert_eq!(lookup("(#_when-let "), ("macro", "when-let"));
+        assert_eq!(lookup("(when-let x)"), ("function", "custom-when-let"));
+    }
 }

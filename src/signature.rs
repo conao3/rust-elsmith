@@ -191,7 +191,24 @@ fn tokens(text: &str) -> Vec<(usize, usize)> {
         while at < bytes.len() {
             match bytes[at] {
                 b'\\' => {
-                    at = (at + 2).min(bytes.len());
+                    at += 1;
+                    if let Some(ch) = text[at..].chars().next() {
+                        at += ch.len_utf8();
+                    }
+                    continue;
+                }
+                b'?' if !in_string
+                    && (at == start
+                        || bytes[at - 1].is_ascii_whitespace()
+                        || matches!(bytes[at - 1], b'(' | b'[' | b'\'' | b'`' | b',')) =>
+                {
+                    at += 1;
+                    if bytes.get(at) == Some(&b'\\') {
+                        at += 1;
+                    }
+                    if let Some(ch) = text[at..].chars().next() {
+                        at += ch.len_utf8();
+                    }
                     continue;
                 }
                 b'"' => in_string = !in_string,
@@ -373,11 +390,16 @@ mod tests {
         assert_eq!(with_strings.parameters[2].label, "(SUFFIX \") \")");
         assert_eq!(with_strings.parameters[3].label, "B");
 
-        let with_chars =
-            parse_usage("(pair S &optional (OPEN ?\\() (CLOSE ?\\)) (SEP ?\\ ))").unwrap();
-        assert_eq!(with_chars.parameters.len(), 4);
+        let with_chars = parse_usage(
+            "(pair PRED? &optional (OPEN ?\\() (CLOSE ?\\)) (SEP ?\\ ) (QUOTE ?\") TAIL)",
+        )
+        .unwrap();
+        assert_eq!(with_chars.parameters.len(), 6);
+        assert_eq!(with_chars.parameters[0].label, "PRED?");
         assert_eq!(with_chars.parameters[1].label, "(OPEN ?\\()");
         assert_eq!(with_chars.parameters[2].label, "(CLOSE ?\\))");
         assert_eq!(with_chars.parameters[3].label, "(SEP ?\\ )");
+        assert_eq!(with_chars.parameters[4].label, "(QUOTE ?\")");
+        assert_eq!(with_chars.parameters[5].label, "TAIL");
     }
 }

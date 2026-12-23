@@ -2287,15 +2287,148 @@ mod tests {
             .collect();
         assert_eq!(labels, vec!["plist:", "prop:", "x:"]);
 
-        let def_pos = world
-            .lines(text)
-            .point(text.find("d-plist-get").unwrap() + 2);
-        let target = World::target(
-            world.view(uri).unwrap(),
-            text.find("d-plist-get").unwrap() + 2,
-        )
-        .unwrap();
+        let call_offset = text.find("(d-plist-get").unwrap() + 2;
+        let call_pos: Position =
+            serde_json::from_value(world.lines(text).position(call_offset)).unwrap();
+        let target = World::target(world.view(uri).unwrap(), call_offset).unwrap();
         assert_eq!(target.name, "my-plist-get");
-        let _ = def_pos;
+        let hover = world.hover(uri, call_pos);
+        assert!(
+            hover["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("(my-plist-get PLIST PROP)"),
+            "{hover:?}"
+        );
+        let defs = world.definition(uri, call_pos, false);
+        assert_eq!(defs[0]["range"]["start"]["line"], 1);
+    }
+
+    #[test]
+    fn shorthands_and_inhibit_prefix_resolve_hover_definition_signature_and_semantic_tokens() {
+        let text = ";;; -*- lexical-binding: t -*-\n\
+                    (defun d-work (item) \"Expanded work.\" item)\n\
+                    (defmacro #_d-work (raw) \"Literal macro.\" (list 'quote raw))\n\
+                    (defmacro #_when-let (spec &rest body) \"Modeled macro.\" (cons 'progn body))\n\
+                    (defun when-let (value) \"Custom shorthand fn.\" value)\n\
+                    (defun d-entry (xs)\n\
+                      (d-work xs)\n\
+                      (#_d-work xs)\n\
+                      (wl-let ((a xs)) a)\n\
+                      (#_when-let ((b xs)) b)\n\
+                      (when-let xs))\n\
+                    ;; Local Variables:\n\
+                    ;; read-symbol-shorthands: ((\"d-\" . \"my-\") (\"wl-\" . \"when-\") (\"when-\" . \"custom-when-\"))\n\
+                    ;; End:\n";
+        let mut docs = crate::document::Documents::default();
+        let uri = "file:///shorthands.el";
+        docs.open(json!({
+            "textDocument": {"uri": uri, "languageId": "emacs-lisp", "version": 1, "text": text}
+        }));
+        let world = World {
+            documents: &docs,
+            workspace: None,
+            catalog: None,
+            cache: None,
+            encoding: Encoding::Utf16,
+            client: &Value::Null,
+        };
+        let lines = world.lines(text);
+        let pos_at =
+            |offset: usize| -> Position { serde_json::from_value(lines.position(offset)).unwrap() };
+
+        // Shorthand call `(d-work xs)` -> `my-work` (line 1, function).
+        let short_pos = pos_at(text.find("(d-work xs)").unwrap() + 2);
+        let short_hover = world.hover(uri, short_pos);
+        assert!(
+            short_hover["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("(my-work ITEM)"),
+            "{short_hover:?}"
+        );
+        assert_eq!(
+            world.definition(uri, short_pos, false)[0]["range"]["start"]["line"],
+            1
+        );
+
+        // `#_`-inhibited call `(#_d-work xs)` -> literal `d-work` (line 2, macro).
+        let raw_pos = pos_at(text.find("(#_d-work xs)").unwrap() + 3);
+        let raw_hover = world.hover(uri, raw_pos);
+        assert!(
+            raw_hover["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("(d-work RAW)"),
+            "{raw_hover:?}"
+        );
+        assert_eq!(
+            world.definition(uri, raw_pos, false)[0]["range"]["start"]["line"],
+            2
+        );
+
+        // Hand-modeled head `(wl-let ((a xs)) a)` resolves via `analysis.heads` -> `when-let` (line 3).
+        let wl_call = text.find("(wl-let ((a xs)) a)").unwrap();
+        let wl_pos = pos_at(wl_call + 2);
+        let wl_hover = world.hover(uri, wl_pos);
+        assert!(
+            wl_hover["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("(when-let SPEC &rest BODY)"),
+            "{wl_hover:?}"
+        );
+        assert_eq!(
+            world.definition(uri, wl_pos, false)[0]["range"]["start"]["line"],
+            3
+        );
+        let wl_sig = world.signature_help(uri, pos_at(wl_call + "(wl-let ".len()));
+        assert_eq!(
+            wl_sig["signatures"][0]["label"],
+            "(when-let SPEC &rest BODY)"
+        );
+
+        // `#_`-inhibited hand-modeled head `(#_when-let ((b xs)) b)` -> `when-let` (line 3),
+        // whereas uninhibited `(when-let xs)` -> `custom-when-let` (line 4).
+        let raw_wl_call = text.find("(#_when-let ((b xs)) b)").unwrap();
+        let raw_wl_pos = pos_at(raw_wl_call + 3);
+        assert_eq!(
+            world.definition(uri, raw_wl_pos, false)[0]["range"]["start"]["line"],
+            3
+        );
+        let raw_wl_sig = world.signature_help(uri, pos_at(raw_wl_call + "(#_when-let ".len()));
+        assert_eq!(
+            raw_wl_sig["signatures"][0]["label"],
+            "(when-let SPEC &rest BODY)"
+        );
+        let custom_wl_pos = pos_at(text.find("(when-let xs)").unwrap() + 2);
+        assert_eq!(
+            world.definition(uri, custom_wl_pos, false)[0]["range"]["start"]["line"],
+            4
+        );
+
+        // Decode LSP semantic tokens and verify token types on all five call heads.
+        let data = world.semantic_tokens(uri, None).unwrap();
+        let mut line = 0u32;
+        let mut col = 0u32;
+        let mut by_line_col = HashMap::new();
+        for chunk in data.as_chunks::<5>().0 {
+            if chunk[0] > 0 {
+                line += chunk[0];
+                col = chunk[1];
+            } else {
+                col += chunk[1];
+            }
+            by_line_col.insert((line, col), semantic::TOKEN_TYPES[chunk[3] as usize]);
+        }
+        let token_at = |needle: &str| -> Option<&str> {
+            let (l, c) = lines.point(text.find(needle).unwrap() + 1);
+            by_line_col.get(&(l as u32, c as u32)).copied()
+        };
+        assert_eq!(token_at("(d-work xs)"), Some("function"));
+        assert_eq!(token_at("(#_d-work xs)"), Some("macro"));
+        assert_eq!(token_at("(wl-let "), Some("macro"));
+        assert_eq!(token_at("(#_when-let "), Some("macro"));
+        assert_eq!(token_at("(when-let xs)"), Some("function"));
     }
 }

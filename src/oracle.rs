@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -100,14 +100,26 @@ impl Job {
 }
 
 fn stderr_tail(path: &Path) -> String {
-    let Ok(file) = fs::File::open(path) else {
+    const MAX_TAIL_BYTES: u64 = 8192;
+    let Ok(mut file) = fs::File::open(path) else {
         return String::new();
     };
+    let len = file.metadata().map_or(0, |meta| meta.len());
+    let truncated_head =
+        len > MAX_TAIL_BYTES && file.seek(SeekFrom::End(-(MAX_TAIL_BYTES as i64))).is_ok();
     let mut bytes = Vec::new();
-    if file.take(8192).read_to_end(&mut bytes).is_err() {
+    if file.take(MAX_TAIL_BYTES).read_to_end(&mut bytes).is_err() {
         return String::new();
     }
-    let text = String::from_utf8_lossy(&bytes);
+    let slice = if truncated_head {
+        match bytes.iter().position(|&byte| byte == b'\n') {
+            Some(pos) if pos + 1 < bytes.len() => &bytes[pos + 1..],
+            _ => &bytes,
+        }
+    } else {
+        &bytes
+    };
+    let text = String::from_utf8_lossy(slice);
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
@@ -212,5 +224,21 @@ impl Report {
                 }))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stderr_tail_reads_final_lines_past_8kib() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stderr.log");
+        let mut content = "early noise line\n".repeat(700);
+        content.push_str("tail-1\ntail-2\ntail-3\n");
+        assert!(content.len() > 8192);
+        fs::write(&log, content).unwrap();
+        assert_eq!(stderr_tail(&log), "tail-1 | tail-2 | tail-3");
     }
 }

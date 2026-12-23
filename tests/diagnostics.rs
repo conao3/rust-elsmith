@@ -439,6 +439,60 @@ fn project_macros_expand_on_demand_and_cache_the_result() {
     );
 }
 
+#[test]
+fn macro_expansion_honors_shorthands_inhibit_prefix_and_local_variables_end() {
+    let Some(emacs) = emacs() else {
+        return;
+    };
+    let mut wire = Session::start(json!({}), true, Some(&emacs));
+    let file = wire.file("shorthand-macro.el");
+    let text = format!(
+        "{HEADER}(defun d-item () 1)\n(defun #_d-item () 2)\n(defmacro d-wrap (x) (list 'list ''from-shorthand x))\n(defmacro #_d-wrap (x) (list 'list ''from-inhibited x))\n(defun d-caller ()\n(d-wrap (d-item))\n(#_d-wrap (#_d-item)))\n;; Local Variables:\n;; read-symbol-shorthands: ((\"d-\" . \"my-\"))\n;; End:\n;; Trailing note outside block: read-symbol-shorthands: ((\"d-\" . \"wrong-\"))\n"
+    );
+    fs::write(&file, &text).unwrap();
+    wire.open(&file, 1, &text);
+
+    let short_line = text
+        .lines()
+        .position(|line| line.starts_with("(d-wrap "))
+        .unwrap();
+    let short_id = wire.request(
+        "workspace/executeCommand",
+        json!({
+            "command": "elsmith.expandMacro",
+            "arguments": [{"uri": uri(&file), "position": {"line": short_line, "character": 2}}]
+        }),
+    );
+    let short_res = wire.wait(|message| message["id"] == short_id)["result"].clone();
+    assert_eq!(
+        short_res,
+        json!({
+            "once": "(list 'from-shorthand (my-item))",
+            "all": "(list 'from-shorthand (my-item))"
+        })
+    );
+
+    let raw_line = text
+        .lines()
+        .position(|line| line.starts_with("(#_d-wrap "))
+        .unwrap();
+    let raw_id = wire.request(
+        "workspace/executeCommand",
+        json!({
+            "command": "elsmith.expandMacro",
+            "arguments": [{"uri": uri(&file), "position": {"line": raw_line, "character": 3}}]
+        }),
+    );
+    let raw_res = wire.wait(|message| message["id"] == raw_id)["result"].clone();
+    assert_eq!(
+        raw_res,
+        json!({
+            "once": "(list 'from-inhibited (d-item))",
+            "all": "(list 'from-inhibited (d-item))"
+        })
+    );
+}
+
 fn run_pass(emacs: &Path, package: Option<&str>) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("sample.el");
