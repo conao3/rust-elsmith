@@ -10,7 +10,10 @@ elsmith is an Emacs Lisp language server. The executable synchronizes text over 
 - Keep the parser faithful to `read0` in Emacs 31.1 `src/lread.c`. `make corpus` must report zero error nodes and zero form-count mismatches against Emacs `read`.
 - Stage `lean/` and `.leanfran/cache/` with any source change to a `lean!` block.
 - Add a useful theorem and a leanassay test in the same change as a new Rust-called generated function.
-- Preserve the user allowlist as the sole authority for workspace trust.
+- Preserve the user allowlist as the sole authority for workspace trust. `trust add-root` refuses the filesystem root, the home directory and its parents without `--force`.
+- Keep `check check-file` on the server's code path: `lsp::check_source` opens the text as a document of the resolved workspace. Search `PATH` for Emacs with the current and checked workspaces excluded.
+- Keep modules of `src/lib.rs` private unless the binary or an integration test needs them.
+- On Linux, `src/oracle/process.rs` adopts and kills detached descendants of a job. On macOS, it records descendants every 20 ms with `proc_listchildpids` and matches start times before it kills them. Check macOS code with `cargo check --tests --target aarch64-apple-darwin`.
 
 ## Diagnostics
 
@@ -85,5 +88,6 @@ Every function has zero untested and zero timed-out mutants. Untyped mutants are
 - `nix develop --command make check-protocol` scores the strict-client session and two proxy sessions, one with no client capabilities and one with UTF-8, Markdown and resolve support.
 - `nix develop --command make check-editors` exercises Emacs 31.1 (vowls and Eglot) and Neovim against the server through `lsp-touchstone`.
 - `nix develop --command make bench-slo` measures startup and latency targets against the release build and writes `test-out/slo.json`.
+- `nix flake check` builds the package and runs Clippy and the formatting check as derivations. CI runs `make audit` when `lean/` or `audit/` changes, and builds and tests on macOS.
 - `nix build` builds the packaged CLI with crane, which keeps the dependencies in their own derivation, and runs the Rust tests without Emacs. `./result/bin/elsmith --version` checks the result.
 - `gh actions-lock --verify` checks workflow action pins.

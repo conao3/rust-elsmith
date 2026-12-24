@@ -723,6 +723,148 @@ fn catalog_commands_build_show_and_report_missing_emacs() {
     assert_eq!(relative.status.code(), Some(254));
 }
 
+#[test]
+fn check_file_resolves_the_workspace_and_builds_the_catalog() {
+    let install = Install::new();
+    let nested = install.workspace.join("lisp/sub");
+    fs::create_dir_all(&nested).unwrap();
+    let text = ";;; -*- lexical-binding: t -*-\n(disk-only 1)\n(sibling-old 1 2)\n(fake-filter 1 2)\n(no-such-fn)\n(let ((unused 1)) nil)\n";
+    let file = nested.join("target.el");
+    fs::write(&file, text).unwrap();
+    let elsewhere = install.root.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let path = install.emacs.parent().unwrap();
+    let check = |file: &Path, args: &[&str], path: &Path| {
+        let output = install
+            .command()
+            .current_dir(&elsewhere)
+            .env("PATH", path)
+            .args(["check", "check-file", "--file"])
+            .arg(file)
+            .args(args)
+            .stdin(fs::File::open(nested.join("target.el")).unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let found: Vec<String> = report["Diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| format!("{} {}", item["Line"], item["Code"].as_str().unwrap()))
+            .collect();
+        (found, String::from_utf8(output.stderr).unwrap())
+    };
+    let count = || fs::read_to_string(install.logs.join("count.txt")).unwrap_or_default();
+
+    // No marker and no Emacs: only the file itself is known.
+    let (found, stderr) = check(&file, &[], Path::new(""));
+    assert_eq!(found, ["5 unused-local"]);
+    assert_eq!(stderr, "");
+
+    // An explicit root adds the index. `--no-catalog` never starts Emacs.
+    let root = install.workspace.to_str().unwrap();
+    let indexed = [
+        "1 missing-require",
+        "2 missing-require",
+        "2 arity",
+        "5 unused-local",
+    ];
+    let (found, _) = check(&file, &["--workspace-root", root, "--no-catalog"], path);
+    assert_eq!(found, indexed);
+    assert_eq!(count(), "");
+
+    // A marker selects the root and applies its settings. The catalog is built once.
+    fs::write(
+        install.workspace.join("elsmith.toml"),
+        "[diagnostics]\ndisabled = [\"unused-local\", \"no-such-code\", \"checkdoc\"]\n",
+    )
+    .unwrap();
+    let full = [
+        "1 missing-require",
+        "2 missing-require",
+        "2 arity",
+        "4 unbound-symbol",
+    ];
+    for _ in 0..2 {
+        let (found, stderr) = check(&file, &[], path);
+        assert_eq!(found, full);
+        assert_eq!(
+            stderr,
+            "elsmith: elsmith.toml: unknown diagnostic `no-such-code` is ignored\n"
+        );
+        assert_eq!(count(), "x");
+    }
+    let (found, _) = check(&file, &["--disable", "missing-require"], path);
+    assert_eq!(found, ["2 arity", "4 unbound-symbol"]);
+
+    // Standard input belongs to a workspace only when the root is given.
+    let (found, _) = check(Path::new("-"), &["--workspace-root", root], path);
+    assert_eq!(found, full);
+    let (found, _) = check(Path::new("-"), &["--no-catalog"], path);
+    assert_eq!(found, ["5 unused-local"]);
+
+    // A nested marker is nearer than the outer one.
+    fs::write(install.workspace.join("lisp/Eask"), "").unwrap();
+    let (found, _) = check(&file, &["--no-catalog"], path);
+    assert_eq!(found, ["5 unused-local"]);
+
+    let fails = |args: &[&str]| {
+        let mut command = install.command();
+        command.args(["check", "check-file", "--file"]).arg(&file);
+        command.args(args).output().unwrap().status.code()
+    };
+    assert_eq!(fails(&["--workspace-root", "missing"]), Some(254));
+    assert_eq!(
+        fails(&["--workspace-root", file.to_str().unwrap()]),
+        Some(254)
+    );
+    assert_eq!(fails(&["--no-catalog", "--emacs", "/bin/emacs"]), Some(252));
+    assert_eq!(fails(&["--emacs", "/no/such/emacs"]), Some(254));
+}
+
+#[test]
+fn the_cli_never_takes_emacs_from_the_current_or_checked_workspace() {
+    let install = Install::new();
+    let bin = install.workspace.join("bin");
+    let nested = install.workspace.join("lisp");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    fs::copy(&install.emacs, bin.join("emacs")).unwrap();
+    let source = install.workspace.join("disk.el");
+    let run = |dir: &Path, args: &[&str]| {
+        let mut command = install.command();
+        command.current_dir(dir).env("PATH", &bin).args(args);
+        command.output().unwrap()
+    };
+    let build = ["catalog", "build-catalog"];
+    let check = ["check", "check-file", "--file", source.to_str().unwrap()];
+    let started = || install.logs.join("count.txt").exists();
+
+    // The current directory is excluded without a marker.
+    assert_eq!(run(&install.workspace, &build).status.code(), Some(254));
+    assert!(!started());
+
+    // A marker extends the exclusion to every directory below it and to the checked file.
+    fs::write(install.workspace.join("Keg"), "(source gnu)\n").unwrap();
+    assert_eq!(run(&nested, &build).status.code(), Some(254));
+    assert!(run(&install.root, &check).status.success());
+    assert!(!started());
+
+    // An explicit path is the user's own choice, and other directories do not matter.
+    let emacs = bin.join("emacs");
+    let explicit = [
+        "catalog",
+        "build-catalog",
+        "--emacs",
+        emacs.to_str().unwrap(),
+    ];
+    assert!(run(&install.workspace, &explicit).status.success());
+    fs::create_dir(install.root.join("elsewhere")).unwrap();
+    let outside = run(&install.root.join("elsewhere"), &build);
+    assert!(outside.status.success(), "{outside:?}");
+}
+
 fn system_emacs() -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     env::split_paths(&path)

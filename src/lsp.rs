@@ -537,6 +537,11 @@ impl<'a> Server<'a> {
                 "identifier": "elsmith", "interFileDependencies": true, "workspaceDiagnostics": true
             });
         }
+        if self.has_capability("/workspace/workspaceFolders") {
+            result["capabilities"]["workspace"] = json!({
+                "workspaceFolders": {"supported": true, "changeNotifications": true}
+            });
+        }
         if self
             .client
             .pointer("/textDocument/codeAction/codeActionLiteralSupport")
@@ -611,6 +616,7 @@ impl<'a> Server<'a> {
                 self.ensure_loaded();
                 self.intelligence(method, params)
             }
+            "workspace/executeCommand" => Err((-32602, "Unknown command")),
             _ => Err((-32601, "Method not found")),
         }
     }
@@ -818,10 +824,8 @@ impl<'a> Server<'a> {
                 }
             }
             "workspace/didChangeConfiguration" => {
-                if let Some(config) = params
-                    .get("settings")
-                    .and_then(project::diagnostics_from_lsp_value)
-                {
+                let settings = params.get("settings");
+                if let Some(config) = settings.and_then(project::diagnostics_from_lsp_value) {
                     let mut probe = DiagnosticFilter::default();
                     let mut notes = Vec::new();
                     probe.apply(&config, &mut notes, "workspace/didChangeConfiguration");
@@ -831,9 +835,17 @@ impl<'a> Server<'a> {
                     if !config.ignored {
                         self.client_diagnostics = Some(config);
                     }
+                } else if settings.is_some_and(|value| value.is_object() || value.is_null()) {
+                    self.client_diagnostics = None;
                 }
                 self.diagnostic_config_changed();
             }
+            "workspace/didChangeWorkspaceFolders" => match folder_change(&params) {
+                Some((added, removed)) => self.change_workspace_folders(added, &removed),
+                None => {
+                    let _ = writeln!(self.log, "Ignored invalid {method} notification");
+                }
+            },
             "window/workDoneProgress/cancel" => {
                 if let Some(token) = params.get("token").and_then(Value::as_str) {
                     self.cancel_oracle(None, Some(token));
@@ -862,6 +874,22 @@ impl<'a> Server<'a> {
             _ => {}
         }
         None
+    }
+
+    fn change_workspace_folders(&mut self, added: Vec<PathBuf>, removed: &[PathBuf]) {
+        let mut workspaces = self.workspaces.clone();
+        workspaces.retain(|root| !removed.contains(root));
+        for root in added {
+            if !workspaces.contains(&root) {
+                workspaces.push(root);
+            }
+        }
+        if workspaces == self.workspaces {
+            return;
+        }
+        self.workspaces = workspaces;
+        self.reload_environment = true;
+        self.diagnostic_config_changed();
     }
 
     fn dispatch(&mut self, message: Value) -> Dispatch {
@@ -939,11 +967,24 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn workspace_roots(params: &Value) -> Vec<PathBuf> {
-    let to_path = |value: &Value| {
-        let uri = url::Url::parse(value.as_str()?).ok()?;
-        uri.to_file_path().ok()
+fn to_path(value: &Value) -> Option<PathBuf> {
+    let uri = url::Url::parse(value.as_str()?).ok()?;
+    uri.to_file_path().ok()
+}
+
+/// The added and removed file folders of a `workspace/didChangeWorkspaceFolders` event.
+fn folder_change(params: &Value) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let folders = |key: &str| {
+        let folders = params.get("event")?.get(key)?.as_array()?;
+        let paths = folders
+            .iter()
+            .filter_map(|folder| folder.get("uri").and_then(to_path));
+        Some(paths.collect())
     };
+    Some((folders("added")?, folders("removed")?))
+}
+
+fn workspace_roots(params: &Value) -> Vec<PathBuf> {
     if let Some(folders) = params.get("workspaceFolders").and_then(Value::as_array) {
         folders
             .iter()
@@ -962,31 +1003,26 @@ fn workspace_roots(params: &Value) -> Vec<PathBuf> {
     }
 }
 
-pub fn check_source(text: &str, catalog: Option<&Catalog>) -> Vec<Value> {
-    check_source_with_filter(text, catalog, &DiagnosticFilter::default())
-}
-
-pub fn check_source_with_filter(
-    text: &str,
+/// The static diagnostics of `text`, resolved like the open buffer `uri` of a server session.
+pub fn check_source(
+    text: String,
+    uri: &str,
     catalog: Option<&Catalog>,
+    environment: Option<project::Environment>,
     filter: &DiagnosticFilter,
 ) -> Vec<Value> {
-    let tree = crate::syntax::Tree::parse_str(text);
-    let analysis = crate::analysis::analyze(text, &tree);
-    let view = crate::intel::View {
-        uri: "untitled:check-file",
-        text,
-        tree: &tree,
-        analysis: &analysis,
-    };
+    let workspace = environment.map(|environment| Workspace::build(vec![environment], false));
+    let mut documents = Documents::default();
+    documents.insert(uri.to_owned(), 0, text);
     let world = World {
-        documents: &Documents::default(),
-        workspace: None,
+        documents: &documents,
+        workspace: workspace.as_ref(),
         catalog,
         cache: None,
         encoding: crate::position::Encoding::Utf16,
         client: &Value::Null,
     };
+    let view = world.view(uri).expect("the document was inserted");
     crate::diagnostics::collect_with_filter(&world, view, filter)
         .0
         .into_iter()
@@ -1301,6 +1337,115 @@ mod tests {
             3,
             "{logged}"
         );
+    }
+
+    #[test]
+    fn settings_without_a_diagnostics_section_reset_the_client_layer_only() {
+        let mut log = io::sink();
+        let mut server = Server::new(&mut log, Options::default());
+        server.config_dir = None;
+        server.enter(Event::Initialize);
+        server.enter(Event::Initialized);
+        server.catalog = Loader::Ready(None);
+        server.workspace = Loader::Ready(Workspace::build(Vec::new(), false));
+        server.init_diagnostics =
+            project::diagnostics_from_lsp_value(&json!({"diagnostics": {"disabled": ["arity"]}}));
+        let disabled = |server: &Server, code: &str| {
+            server
+                .diagnostic_filter("file:///demo.el")
+                .is_disabled(code)
+        };
+        for (params, kept) in [
+            (json!({"settings": {}}), false),
+            (json!({"settings": null}), false),
+            (json!({"settings": {"elsmith": {}}}), false),
+            (json!({"settings": {"other": 1}}), false),
+            (json!({"settings": "bad"}), true),
+            (json!({"settings": []}), true),
+            (json!({}), true),
+        ] {
+            server.notify(
+                "workspace/didChangeConfiguration",
+                json!({"settings": {"diagnostics": {"disabled": ["unused-local"]}}}),
+            );
+            assert!(disabled(&server, "unused-local"));
+            server.notify("workspace/didChangeConfiguration", params.clone());
+            assert_eq!(disabled(&server, "unused-local"), kept, "{params}");
+            assert!(disabled(&server, "arity"), "{params}");
+        }
+    }
+
+    #[test]
+    fn workspace_folder_changes_update_roots_and_reload_the_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let folder = |name: &str| {
+            let dir = base.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("lib.el"), format!("(defun {name}-fn () 1)\n")).unwrap();
+            let uri = url::Url::from_directory_path(&dir).unwrap().to_string();
+            (dir, json!({"uri": uri, "name": name}))
+        };
+        let (first, first_folder) = folder("first");
+        let (second, second_folder) = folder("second");
+
+        let mut log = io::sink();
+        let mut server = Server::new(&mut log, Options::default());
+        server.config_dir = None;
+        server.cache_dir = None;
+        let result = server
+            .initialize(json!({
+                "capabilities": {"workspace": {"workspaceFolders": true}},
+                "workspaceFolders": [first_folder]
+            }))
+            .unwrap();
+        assert_eq!(
+            result["capabilities"]["workspace"]["workspaceFolders"],
+            json!({"supported": true, "changeNotifications": true})
+        );
+        server.enter(Event::Initialized);
+        let settle = |server: &mut Server| {
+            server.ensure_loaded();
+            assert!(server.loaders_ready());
+        };
+        let defined = |server: &Server, name: &str| {
+            let workspace = server.workspace.get().unwrap();
+            workspace.files_defining(name).count()
+        };
+        settle(&mut server);
+        assert_eq!(defined(&server, "first-fn"), 1);
+        assert_eq!(defined(&server, "second-fn"), 0);
+
+        let change =
+            |added: Value, removed: Value| json!({"event": {"added": added, "removed": removed}});
+        server.notify(
+            "workspace/didChangeWorkspaceFolders",
+            change(json!([second_folder, first_folder]), json!([])),
+        );
+        assert_eq!(server.workspaces, vec![first.clone(), second.clone()]);
+        settle(&mut server);
+        assert_eq!(defined(&server, "first-fn"), 1);
+        assert_eq!(defined(&server, "second-fn"), 1);
+
+        server.notify(
+            "workspace/didChangeWorkspaceFolders",
+            change(json!([]), json!([first_folder])),
+        );
+        assert_eq!(server.workspaces, vec![second.clone()]);
+        settle(&mut server);
+        assert_eq!(defined(&server, "first-fn"), 0);
+        assert_eq!(defined(&server, "second-fn"), 1);
+
+        for ignored in [
+            json!({}),
+            json!({"event": {"added": [second_folder]}}),
+            change(json!([{"name": "no uri"}]), json!([])),
+            change(json!([second_folder]), json!([first_folder])),
+        ] {
+            server.notify("workspace/didChangeWorkspaceFolders", ignored);
+            assert_eq!(server.workspaces, vec![second.clone()]);
+            assert!(!server.reload_environment);
+        }
     }
 
     #[test]

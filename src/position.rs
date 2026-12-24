@@ -472,20 +472,20 @@ pub fn apply_content_change(
     Some((replaced, edit))
 }
 
-pub fn apply_content_changes(
-    mut text: String,
-    encoding: Encoding,
-    changes: Vec<ContentChange>,
-) -> Option<String> {
-    for change in changes {
-        text = apply_content_change(&text, encoding, change)?.0;
-    }
-    Some(text)
-}
-
 #[cfg(test)]
 mod changes_tests {
     use super::*;
+
+    fn apply_content_changes(
+        mut text: String,
+        encoding: Encoding,
+        changes: Vec<ContentChange>,
+    ) -> Option<String> {
+        for change in changes {
+            text = apply_content_change(&text, encoding, change)?.0;
+        }
+        Some(text)
+    }
 
     fn incremental(line: u32, start: u32, end: u32, text: &str) -> ContentChange {
         ContentChange {

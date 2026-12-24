@@ -1217,7 +1217,8 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         );
         let text = std::fs::read_to_string(path).unwrap();
-        crate::lsp::check_source(&text, None)
+        let filter = crate::project::DiagnosticFilter::default();
+        crate::lsp::check_source(text, "untitled:check-file", None, None, &filter)
             .into_iter()
             .filter(|item| item["Code"] == "emacs-version-requirement")
             .map(|item| {

@@ -75,6 +75,20 @@ pub fn config_dir() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no user configuration directory"))
 }
 
+/// Whether `path` is the filesystem root, the home directory or a parent of the home directory.
+pub fn is_broad(path: &Path) -> bool {
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute());
+    contains_home(path, home.as_deref())
+}
+
+fn contains_home(path: &Path, home: Option<&Path>) -> bool {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let path = canonical(path);
+    path.parent().is_none() || home.is_some_and(|home| canonical(home).starts_with(&path))
+}
+
 impl Allowlist {
     pub fn load(dir: &Path) -> io::Result<Self> {
         let source = match fs::read_to_string(dir.join("trusted-roots.toml")) {
@@ -97,7 +111,22 @@ impl Allowlist {
         &self.roots
     }
 
+    /// Trusts `path` unless it is too broad to delegate code execution to by accident.
     pub fn add(dir: &Path, path: &Path) -> io::Result<Self> {
+        if is_broad(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} contains the home directory or the whole filesystem; pass --force to trust it",
+                    path.display()
+                ),
+            ));
+        }
+        Self::add_forced(dir, path)
+    }
+
+    /// Trusts `path` even when it is the filesystem root or contains the home directory.
+    pub fn add_forced(dir: &Path, path: &Path) -> io::Result<Self> {
         let root = path.canonicalize()?;
         if !root.is_dir() {
             return Err(io::Error::new(
@@ -254,6 +283,29 @@ mod tests {
         assert!(!trust.permits(&workspace, &[&dependency]));
         trust.refresh(Some(&dir)).unwrap();
         assert_eq!(trust.epoch(), 1);
+    }
+
+    #[test]
+    fn roots_that_contain_the_home_directory_are_broad() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("users/me");
+        let project = home.join("project");
+        let alias = temp.path().join("alias");
+        fs::create_dir_all(&project).unwrap();
+        symlink(&home, &alias).unwrap();
+        assert!(contains_home(Path::new("/"), None));
+        for path in [
+            &home,
+            &alias,
+            &temp.path().join("users"),
+            &home.join("project/.."),
+        ] {
+            assert!(contains_home(path, Some(&home)), "{}", path.display());
+        }
+        assert!(contains_home(&home, Some(&alias)));
+        assert!(!contains_home(&project, Some(&home)));
+        assert!(!contains_home(&home, None));
+        assert!(!contains_home(&temp.path().join("user"), Some(&home)));
     }
 
     #[test]

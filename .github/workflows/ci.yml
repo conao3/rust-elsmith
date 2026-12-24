@@ -34,3 +34,50 @@ jobs:
       - run: ./result/bin/elsmith --version
       - run: nix develop --command make check-protocol check-editors ELSMITH_BINARY=result/bin/elsmith
       - run: nix develop --command cargo publish --locked --dry-run
+
+  audit:
+    name: Mutation audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Look for changes in lean/ and audit/
+        id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if git diff --quiet "$BASE...HEAD" -- lean audit; then
+            echo "proofs=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "proofs=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: cachix/install-nix-action@v32.1.1
+        if: steps.changes.outputs.proofs == 'true'
+      - uses: nix-community/cache-nix-action@v7.0.2
+        if: steps.changes.outputs.proofs == 'true'
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix', 'Cargo.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          save: false
+      - run: nix develop --command make audit
+        if: steps.changes.outputs.proofs == 'true'
+
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32.1.1
+      - uses: nix-community/cache-nix-action@v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix', 'Cargo.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+      - run: nix build
+      - run: ./result/bin/elsmith --version
+      - run: nix develop --command cargo test --locked

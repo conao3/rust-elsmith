@@ -109,7 +109,6 @@ pub struct FileIndex {
     pub shorthands: Vec<(String, String)>,
     pub(crate) indent_specs: Vec<(String, Indent)>,
     pub round_trips: bool,
-    pub has_errors: bool,
     pub dependency: bool,
 }
 
@@ -159,7 +158,6 @@ impl FileIndex {
         shorthands.shrink_to_fit();
         let mut indent_specs = extract_indentation_specs(&text, &tree);
         indent_specs.shrink_to_fit();
-        let has_errors = tree.errors() != 0;
         Some(Self {
             uri,
             path: path.to_owned(),
@@ -169,7 +167,6 @@ impl FileIndex {
             shorthands,
             indent_specs,
             round_trips: exact,
-            has_errors,
             dependency,
         })
     }
@@ -237,7 +234,6 @@ impl FileIndex {
                 shorthands,
                 indent_specs,
                 round_trips: false,
-                has_errors: tree.errors() != 0,
                 dependency: true,
             });
         }
@@ -278,7 +274,6 @@ impl FileIndex {
                 shorthands: Vec::new(),
                 indent_specs: Vec::new(),
                 round_trips: false,
-                has_errors: false,
                 dependency: true,
             });
         }
@@ -831,11 +826,13 @@ impl Workspace {
         self.files.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
 
-    pub fn watched(&self) -> usize {
+    #[cfg(test)]
+    fn watched(&self) -> usize {
         self.watched.len()
     }
 

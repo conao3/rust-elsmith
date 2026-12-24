@@ -15,6 +15,7 @@
 </p>
 
 <p align="center">
+  <a href="#features">Features</a> |
   <a href="#emacs-catalog">Emacs catalog</a> |
   <a href="#project-environment">Project environment</a> |
   <a href="#install-and-run">Install and run</a> |
@@ -30,12 +31,56 @@
 
 # elsmith
 
+An Emacs package can call a function that its declared minimum Emacs lacks, or one from a file it never requires. Both work in the author's session and fail in the user's. elsmith finds them while you type and in CI, without running your code.
+
+Check a file with one command:
+
+```bash
+nix run github:conao3/rust-elsmith -- --output text check check-file --file foo.el
+```
+
+With Cargo, run `cargo install elsmith --locked` once, then `elsmith --output text check check-file --file foo.el`. To use the same checks in an editor, see [Editor setup](#editor-setup).
+
+**Before.** `foo.el` declares Emacs 26.1 and calls a helper from `foo-lib.el` in the same repository.
+
+```elisp
+;;; foo.el --- Demo package -*- lexical-binding: t; -*-
+;; Package-Requires: ((emacs "26.1"))
+;;; Code:
+(defun foo-path (dir file)
+  "Return the path of FILE in DIR."
+  (file-name-concat dir (foo-lib-title file)))
+(provide 'foo)
+;;; foo.el ends here
+```
+
+```text
+foo.el:6:4: warning: `file-name-concat` needs Emacs 28.1, but Package-Requires declares 26.1 [emacs-version-requirement]
+foo.el:6:26: warning: `foo-lib-title` comes from feature `foo-lib` [missing-require]
+```
+
+**After.** The header names the Emacs release that the code needs, and the file requires its helper. In an editor, a quick fix inserts the `require`. The report has zero diagnostics.
+
+```elisp
+;;; foo.el --- Demo package -*- lexical-binding: t; -*-
+;; Package-Requires: ((emacs "28.1"))
+;;; Code:
+(require 'foo-lib)
+(defun foo-path (dir file)
+  "Return the path of FILE in DIR."
+  (file-name-concat dir (foo-lib-title file)))
+(provide 'foo)
+;;; foo.el ends here
+```
+
+## Features
+
 elsmith parses Emacs Lisp into a lossless syntax tree, resolves Lisp-2 bindings and indexes the workspace. It serves LSP over stdio and reuses unchanged forms after buffer edits.
 
 | Feature | What elsmith supplies |
 | --- | --- |
 | Navigation | Definitions, declarations and references across open buffers, indexed files and the Emacs catalog. Open buffers take priority over disk. Document symbols, highlights, folding ranges and selection ranges work within a file. Top-level outline headings and comment folds use actual Lisp comments, not comment-like lines inside strings. |
-| Completion and help | Context-aware completion, hover with argument lists and docstrings, and signature help for `&optional`, `&rest` and `&key`. Completion resolve can add a missing `require` when the client declares support for `additionalTextEdits`. |
+| Completion and help | Context-aware completion, hover with argument lists and docstrings, and signature help for `&optional`, `&rest` and `&key`. Completion resolve can add a missing `require` when the client declares support for `additionalTextEdits`. In a file with `read-symbol-shorthands`, completion inserts the short form of a symbol, or the `#_` form when a shorthand would change the typed name. |
 | Semantic display | Full, delta and range semantic tokens based on Emacs 31.1 `elisp-scope`, parameter-name inlay hints and workspace symbol search. |
 | Diagnostics and fixes | Static findings during edits, push or pull delivery, and exact quick fixes. Trusted workspaces also get Emacs byte-compile, Checkdoc, optional package-lint and explicit macro expansion. |
 | Rename and call hierarchy | Capture-checked lexical renames, renames of uniquely defined workspace functions, and incoming and outgoing calls for statically identifiable callees. |
@@ -47,7 +92,7 @@ The name `elsmith` combines `el` (Emacs Lisp), `ls` (language server) and `smith
 
 ## Emacs catalog
 
-The server finds Emacs in this order: `--emacs`, `emacs_path` in `$XDG_CONFIG_HOME/elsmith/config.toml`, then the absolute directories of `PATH`. `--emacs` and `emacs_path` must be absolute. The search skips relative `PATH` entries and any `PATH` entry whose directory or resolved binary lies inside a workspace root. Project files never choose the Emacs binary.
+The server finds Emacs in this order: `--emacs`, `emacs_path` in `$XDG_CONFIG_HOME/elsmith/config.toml`, then the absolute directories of `PATH`. `--emacs` and `emacs_path` must be absolute. The search skips relative `PATH` entries and any `PATH` entry whose directory or resolved binary lies inside a workspace root. For the `check` and `catalog` commands, these roots are the checked workspace, the current directory and every directory above it with `elsmith.toml`, `Keg`, `Eask`, `Cask` or `.git`. The filesystem root, the home directory and its parents do not count as roots for this search unless the client or `--workspace-root` names them. Project files never choose the Emacs binary.
 
 On the first start for an Emacs binary, a background job runs `emacs -Q --batch` in an empty temporary directory. It clears the environment and sets only `HOME`, to that directory. The job records the function, macro, special form, variable and feature tables of that Emacs before it loads anything. Only then does it load `help-fns` to name the C files of primitives and C variables. It evaluates no project code. elsmith stores the result in `$XDG_CACHE_HOME/elsmith/catalog/KEY.json`. `KEY` is a hash of the catalog schema and the real path, modification time and size of the binary. The file also records the Emacs version and the `load-path` order. elsmith rebuilds the catalog when any of those `load-path` directories changes. Standard library sources from `.el.gz` files are written once, read-only, to `$XDG_CACHE_HOME/elsmith/stdlib/KEY/RELATIVE-PATH.el`.
 
@@ -70,7 +115,7 @@ elsmith reads the project configuration as data and never evaluates it. The load
 4. Literal strings for `elisp-flymake-byte-compile-load-path` or `load-path` in `.dir-locals.el`, then `lisp/`, `test/` and the root.
 5. `EMACSLOADPATH`, only for a trusted workspace.
 
-The index walks each root with `.gitignore` rules and keeps compact per-file symbol summaries in memory instead of full syntax trees for closed files. It also reads `.el`, `.el.gz` and `.elc` files directly inside each load path directory that lies outside the root or under `.keg`, `.eask` or `.cask`. It watches every indexed directory without recursion and also accepts `workspace/didChangeWatchedFiles`.
+The index walks each root with `.gitignore` rules and keeps compact per-file symbol summaries in memory instead of full syntax trees for closed files. It also reads `.el`, `.el.gz` and `.elc` files directly inside each load path directory that lies outside the root or under `.keg`, `.eask` or `.cask`. It watches every indexed directory without recursion and also accepts `workspace/didChangeWatchedFiles`. When the client sends `workspace/didChangeWorkspaceFolders`, elsmith resolves the environment of the current folders again and rebuilds the index.
 
 ## Install and run
 
@@ -97,19 +142,23 @@ Point your editor at `elsmith server run-server`. The server reserves stdout for
 
 ```text
 elsmith server run-server [--emacs PATH] [--log-file PATH] [--disable CODE]...
-elsmith check check-file --file PATH|- [--emacs PATH] [--fail-on error|warning] [--disable CODE]...
+elsmith check check-file --file PATH|- [--workspace-root DIR] [--emacs PATH | --no-catalog] [--fail-on error|warning] [--disable CODE]...
 elsmith catalog build-catalog [--emacs PATH] [--force]
 elsmith catalog show-catalog [--emacs PATH]
 elsmith trust list-roots
-elsmith trust add-root --path DIR
+elsmith trust add-root --path DIR [--force]
 elsmith trust remove-root --path DIR
 ```
 
-Use `--output json|text|table` for CLI reports. JSON is the default. `--debug` logs to stderr when no server log file is selected. `--version` prints the version, and a trailing `help` shows command help.
+Use `--output json|text|table` for CLI reports. JSON is the default. `text` prints one tab-separated line per field, then one line per trusted root or one `FILE:LINE:COLUMN: SEVERITY: MESSAGE [CODE]` line per diagnostic. `table` prints the fields and then the roots or diagnostics as aligned tables. In both formats, a list field shows its number of entries, lines and columns start at one, and control characters are escaped. `--debug` logs to stderr when no server log file is selected. `--version` prints the version, and a trailing `help` shows command help.
 
-`check-file` reports `File`, `LexicalBinding`, `Lines`, `Bytes` and `Diagnostics`. `LexicalBinding` follows the cookie scanner of Emacs 31.1 `load`. The cookie must sit in a comment on the first line, or on the second line after a shebang. `nil` gives `false`, any other value gives `true`, and a missing cookie gives `null`. A `Local Variables:` entry for this setting produces a warning. `Diagnostics` contains the static findings with zero-based UTF-16 positions. Symbol checks also use the cached Emacs catalog when available.
+`check-file` reports `File`, `LexicalBinding`, `Lines`, `Bytes` and `Diagnostics`. `LexicalBinding` follows the cookie scanner of Emacs 31.1 `load`. The cookie must sit in a comment on the first line, or on the second line after a shebang. `nil` gives `false`, any other value gives `true`, and a missing cookie gives `null`. A `Local Variables:` entry for this setting produces a warning. In JSON, `Diagnostics` contains the static findings with zero-based UTF-16 positions.
 
-Use `--file -` to check UTF-8 from standard input; the report uses `-` as the file name. By default, findings do not affect the exit status. For CI, `--fail-on error` returns 1 for any error, and `--fail-on warning` returns 1 for any warning or error. The report is printed in either case. Repeat `--disable CODE` to suppress specific static diagnostic codes.
+The check resolves symbols against the workspace index and applies the `[diagnostics]` settings of the user `config.toml` and the workspace `elsmith.toml`. `--workspace-root` names the workspace. Without it, the workspace is the nearest directory above the file with `elsmith.toml`, `Keg`, `Eask`, `Cask` or `.git`, except the filesystem root, the home directory and its parents. A file outside every workspace is checked by itself. Ignored settings are reported on stderr. The check never reads `EMACSLOADPATH`.
+
+`unbound-symbol` and the arity of built-in functions need the Emacs catalog. `check-file` finds Emacs as described in [Emacs catalog](#emacs-catalog) and builds the catalog when no valid cache exists. Without an Emacs installation, these checks are skipped. A failed catalog build is an error. For the same result on machines with and without Emacs, pass `--no-catalog`, which never starts Emacs.
+
+Input must be UTF-8 and at most 4 MiB. A file in another encoding, such as one with an old `coding:` cookie, exits with 254. Convert it to UTF-8 first. Use `--file -` to check standard input; the report uses `-` as the file name, and the input belongs to a workspace only with `--workspace-root`. By default, findings do not affect the exit status. For CI, `--fail-on error` returns 1 for any error, and `--fail-on warning` returns 1 for any warning or error. The report is printed in either case. Repeat `--disable CODE` to suppress specific static diagnostic codes. The Emacs codes `byte-compile`, `checkdoc` and `package-lint` exit with 254 here because `check-file` never reports them.
 
 `build-catalog` and `show-catalog` report the Emacs path, version, cache file, standard library cache directory and the number of functions, primitives, special forms, macros, autoloads, variables, features and libraries. `build-catalog` also reports whether it reused the cache and how long it took. `show-catalog` exits with 254 when no catalog is cached.
 
@@ -117,11 +166,11 @@ CLI exit codes are 0 for success, 252 for usage errors, 254 for rejected input, 
 
 ## Workspace trust
 
-The user manages trust with `elsmith trust add-root` and `elsmith trust remove-root`. The list lives in `$XDG_CONFIG_HOME/elsmith/trusted-roots.toml` or `$HOME/.config/elsmith/trusted-roots.toml`. Set `ELSMITH_CONFIG_DIR` to an absolute directory to use a different list.
+The user manages trust with `elsmith trust add-root` and `elsmith trust remove-root`. The list lives in `$XDG_CONFIG_HOME/elsmith/trusted-roots.toml` or `$HOME/.config/elsmith/trusted-roots.toml`. Set `ELSMITH_CONFIG_DIR` to an absolute directory to use a different list. `add-root` refuses the filesystem root, the home directory and its parents unless you pass `--force`.
 
 Each workspace root must match a canonical directory in the list. Resolved file and dependency targets must also lie inside a trusted canonical root, including targets reached through symbolic links. The server tracks an epoch that advances when it observes a revocation. Changes to trust come exclusively from the user allowlist. Initialization options, configuration notifications, project files and execute commands have no trust authority.
 
-Trust delegates permission to execute project code during byte compilation, linting and macro expansion. Grant it only to projects and dependencies you are willing to execute. Each job has its own temporary directory, a cleared environment and a ten-second time limit. Job code runs with the server user's OS permissions. Revocation stops running jobs and clears their diagnostics and macro expansions. On Unix, stopping or timing out a job kills its process group; automatic parent-death termination and subreaper collection of detached grandchildren (via `PR_SET_PDEATHSIG` and `PR_SET_CHILD_SUBREAPER`) are Linux-specific guarantees. The catalog job uses only the user-chosen Emacs binary and standard libraries, so it runs in untrusted workspaces as well.
+Trust delegates permission to execute project code during byte compilation, linting and macro expansion. Grant it only to projects and dependencies you are willing to execute. Each job has its own temporary directory, a cleared environment and a ten-second time limit. Job code runs with the server user's OS permissions. Revocation stops running jobs and clears their diagnostics and macro expansions. On Unix, stopping or timing out a job kills its process group, and a job also stops when the server dies. On Linux, elsmith also kills every process that left the group, because it adopts them through `PR_SET_CHILD_SUBREAPER`. On macOS, it records the descendants of the job every 20 ms and kills the recorded ones, so a process that detaches and loses its parent between two records can survive. The catalog job uses only the user-chosen Emacs binary and standard libraries, so it runs in untrusted workspaces as well.
 
 ## Diagnostics and code actions
 
@@ -133,7 +182,7 @@ Code actions can prefix an unused lexical local with `_` or insert a `require` f
 
 ### Suppressing diagnostics
 
-Static diagnostic codes (`syntax`, `footer-lexical-binding`, `unused-local`, `missing-require`, `unbound-symbol`, `arity`, `emacs-version-requirement`) and trusted Emacs diagnostic sources (`byte-compile` / `bytecomp` / `elsmith-bytecomp`, `checkdoc` / `elsmith-checkdoc`, `package-lint` / `elsmith-package-lint`) can be disabled in `$XDG_CONFIG_HOME/elsmith/config.toml`, in the workspace `elsmith.toml`, or through LSP `initializationOptions` and `workspace/didChangeConfiguration`. Later layers merge on top of earlier ones, and `enabled` re-enables an entry disabled by an earlier layer. Repeat `--disable CODE` on `server run-server` to suppress a code after every layer; `enabled` cannot re-enable it. An unknown code passed to `--disable` exits with 254. The key is `disabled`, not `disable`. Unknown keys of `config.toml`, of `elsmith.toml`, of their `[diagnostics]` tables and of the LSP `diagnostics` settings, and unknown codes in any of them, are ignored and written to the server log (`--log-file` or `--debug`).
+Static diagnostic codes (`syntax`, `footer-lexical-binding`, `unused-local`, `missing-require`, `unbound-symbol`, `arity`, `emacs-version-requirement`) and trusted Emacs diagnostic sources (`byte-compile` / `bytecomp` / `elsmith-bytecomp`, `checkdoc` / `elsmith-checkdoc`, `package-lint` / `elsmith-package-lint`) can be disabled in `$XDG_CONFIG_HOME/elsmith/config.toml`, in the workspace `elsmith.toml`, or through LSP `initializationOptions` and `workspace/didChangeConfiguration`. Settings in a `workspace/didChangeConfiguration` notification replace those of the previous one, and an object or `null` without a `diagnostics` section clears them. A `diagnostics` value that is not an object is logged and changes nothing. Later layers merge on top of earlier ones, and `enabled` re-enables an entry disabled by an earlier layer. Repeat `--disable CODE` on `server run-server` to suppress a code after every layer; `enabled` cannot re-enable it. An unknown code passed to `--disable` exits with 254. The key is `disabled`, not `disable`. Unknown keys of `config.toml`, of `elsmith.toml`, of their `[diagnostics]` tables and of the LSP `diagnostics` settings, and unknown codes in any of them, are ignored and written to the server log (`--log-file` or `--debug`).
 
 ```toml
 # elsmith.toml or $XDG_CONFIG_HOME/elsmith/config.toml
@@ -144,7 +193,7 @@ disabled = ["missing-require", "checkdoc"]
 
 In LSP settings, pass `{"diagnostics": {"disabled": ["missing-require"]}}` (or nest it under `elsmith`). Disabling all three Emacs sources skips spawning the Emacs diagnostic job on save. Diagnostic filters never affect workspace trust.
 
-To expand a project macro, call `workspace/executeCommand` with command `elsmith.expandMacro` and one argument containing `uri` and the LSP `position` of the macro name in a call. In a trusted workspace with saved dependencies, the result contains `once` and `all` with the expansions from `macroexpand-1` and `macroexpand-all`. elsmith caches the result until the diagnostic snapshot changes.
+To expand a project macro, call `workspace/executeCommand` with command `elsmith.expandMacro` and one argument containing `uri` and the LSP `position` of the macro name in a call. In a trusted workspace with saved dependencies, the result contains `once` and `all` with the expansions from `macroexpand-1` and `macroexpand-all`. elsmith caches the result until the diagnostic snapshot changes. An unknown command returns the error `-32602`.
 
 ## Editor setup
 
@@ -341,7 +390,10 @@ nix develop --command make check-protocol
 nix develop --command make check-editors
 nix develop --command make bench-slo
 nix build
+nix flake check
 ```
+
+`nix flake check` builds the package with its tests and runs Clippy and the formatting check. CI also builds and tests on macOS, and runs `make audit` when `lean/` or `audit/` changes.
 
 `make check` runs formatting, Clippy, the Lean proof build, leankeel proof hygiene for `lean/LeanRustGen/Embed/elsmith` using `leankeel.toml`, Rust tests and stdio tests for rename, call hierarchy and formatting. The formatting test compares a supported fixture with Emacs `indent-region` and checks idempotence. Stage the generated `lean/` and `.leanfran/cache/` files before this check. The Rust tests parse every `.el` and `.el.gz` file of the devShell Emacs. `make corpus` prints the corpus statistics. `make audit` checks for gaps in the theorems with leanassay. `make check-protocol` records a strict-client session and two proxy sessions in `test-out/`. One proxy session declares only push diagnostic support. The other exercises pull diagnostics, UTF-8 positions, Markdown and resolve support. Every report must have zero errors and zero warnings. `make scope-oracle` regenerates `tests/fixtures/scope/expected.json` with Emacs `elisp-scope`, and `make lexical-oracle` regenerates the `lexical-binding` fixtures.
 

@@ -604,13 +604,11 @@ fn optional_package_lint_distinguishes_missing_empty_findings_and_failure() {
     );
 }
 
-#[cfg(target_os = "linux")]
 struct DelayedEmacs {
     temp: tempfile::TempDir,
     emacs: PathBuf,
 }
 
-#[cfg(target_os = "linux")]
 impl DelayedEmacs {
     fn new() -> Self {
         use std::os::unix::fs::PermissionsExt;
@@ -636,7 +634,8 @@ impl DelayedEmacs {
             format!(
                 "#!{shell}\nif [ \"$4\" != ./pass.el ]; then exec '{cat}' '{extracted}' > catalog.json; fi\n\
              '{sleep}' 120 &\nchild=$!\n\
-             printf '%s %s\\n' \"$$\" \"$child\" >> '{marker}'\n\
+             set -m\n'{sleep}' 120 &\ndetached=$!\nset +m\n\
+             printf '%s %s %s\\n' \"$$\" \"$child\" \"$detached\" >> '{marker}'\n\
              printf '%s' '{result}' > result.json\n\
              wait \"$child\"\n",
                 shell = tool("sh").display(),
@@ -663,7 +662,6 @@ impl DelayedEmacs {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn until(mut finished: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
     while !finished() {
@@ -672,22 +670,29 @@ fn until(mut finished: impl FnMut() -> bool) {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn gone(pids: &[libc::pid_t]) -> bool {
-    pids.iter()
-        .all(|pid| !Path::new("/proc").join(pid.to_string()).exists())
+    pids.iter().all(|pid| {
+        let missing = unsafe { libc::kill(*pid, 0) } == -1;
+        missing && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    })
 }
 
-#[cfg(target_os = "linux")]
 fn start_delayed(wire: &mut Session, file: &Path, oracle: &DelayedEmacs) -> Vec<libc::pid_t> {
     let previous = oracle.pids().len();
     wire.document_notification("textDocument/didSave", file);
     wire.wait(progress_create);
-    until(|| oracle.pids().len() == previous + 2);
-    oracle.pids()[previous..].to_vec()
+    until(|| oracle.pids().len() == previous + 3);
+    let pids = oracle.pids()[previous..].to_vec();
+    let group = |pid| unsafe { libc::getpgid(pid) };
+    assert_eq!(group(pids[0]), group(pids[1]));
+    assert_ne!(
+        group(pids[0]),
+        group(pids[2]),
+        "the third process is detached"
+    );
+    pids
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn delayed_jobs_are_killed_on_change_reopen_revocation_and_parent_exit() {
     if emacs().is_none() {
@@ -735,7 +740,6 @@ fn delayed_jobs_are_killed_on_change_reopen_revocation_and_parent_exit() {
     until(|| gone(&pids));
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn jobs_defer_for_dirty_siblings_and_untrusted_workspaces_never_spawn_them() {
     if emacs().is_none() {
@@ -788,7 +792,7 @@ fn jobs_defer_for_dirty_siblings_and_untrusted_workspaces_never_spawn_them() {
     let create = wire.wait(progress_create);
     wire.send(json!({"jsonrpc": "2.0", "id": create["id"], "result": null}));
     wire.wait(|message| message["method"] == "$/progress");
-    until(|| fake.pids().len() == 2);
+    until(|| fake.pids().len() == 3);
     wire.notify(
         "window/workDoneProgress/cancel",
         json!({"token": create["params"]["token"]}),
@@ -852,7 +856,6 @@ fn static_symbol_diagnostics_offer_a_require_only_for_a_resolved_provider() {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn timeout_and_shutdown_reap_the_emacs_process_group() {
     if emacs().is_none() {

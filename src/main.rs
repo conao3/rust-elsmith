@@ -8,9 +8,10 @@ use std::process::ExitCode;
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
 use elsmith::catalog::{self, Catalog};
-use elsmith::project::{DiagnosticFilter, UserConfig};
+use elsmith::project::{self, DiagnosticFilter, Environment, UserConfig};
 use elsmith::{elisp_header, lsp, trust};
 use serde_json::{Value, json};
+use unicode_width::UnicodeWidthStr;
 
 const MAX_CHECK_FILE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -22,7 +23,7 @@ const MAX_CHECK_FILE_BYTES: usize = 4 * 1024 * 1024;
     disable_help_subcommand = true
 )]
 struct Cli {
-    /// Format CLI reports as JSON, tab-separated text, or an ASCII table.
+    /// Format CLI reports as JSON, line-oriented text, or ASCII tables.
     #[arg(long, global = true, value_enum, default_value_t = Output::Json)]
     output: Output,
     /// Write server diagnostic logs to standard error when --log-file is not set.
@@ -36,9 +37,9 @@ struct Cli {
 enum Output {
     /// Pretty-printed JSON object.
     Json,
-    /// Tab-separated key-value lines.
+    /// Tab-separated key-value lines, followed by one line per diagnostic or root.
     Text,
-    /// Aligned ASCII table.
+    /// Aligned ASCII tables.
     Table,
 }
 
@@ -103,13 +104,20 @@ enum Check {
         /// Read PATH, or use - for standard input.
         #[arg(long, value_name = "PATH")]
         file: PathBuf,
-        /// Absolute path to the Emacs executable used to locate a cached catalog.
+        /// Index DIR and read its elsmith.toml. The default is the nearest directory above the file
+        /// with elsmith.toml, Keg, Eask, Cask or .git. Standard input has no default.
+        #[arg(long, value_name = "DIR")]
+        workspace_root: Option<PathBuf>,
+        /// Absolute path to the Emacs executable whose symbol catalog is loaded or built.
         #[arg(long, value_name = "PATH")]
         emacs: Option<PathBuf>,
+        /// Skip the Emacs catalog and the checks that need it.
+        #[arg(long, conflicts_with = "emacs")]
+        no_catalog: bool,
         /// Print the report and exit 1 if diagnostics meet this severity.
         #[arg(long, value_enum)]
         fail_on: Option<CheckFailure>,
-        /// Suppress a diagnostic code (repeatable), e.g. --disable unused-local.
+        /// Suppress a static diagnostic code (repeatable), e.g. --disable unused-local.
         #[arg(long = "disable", value_name = "CODE")]
         disable: Vec<String>,
     },
@@ -125,6 +133,9 @@ enum Trust {
         /// Directory to add to the allowlist.
         #[arg(long, value_name = "DIR")]
         path: PathBuf,
+        /// Allow the filesystem root, the home directory or a parent of the home directory.
+        #[arg(long)]
+        force: bool,
     },
     /// Remove a directory from the user trust allowlist.
     RemoveRoot {
@@ -192,26 +203,128 @@ fn read_checked_source(path: &Path) -> io::Result<String> {
     })
 }
 
-fn check_file(path: &Path, emacs: Option<&Path>, disable: &[String]) -> io::Result<Value> {
-    let mut filter = DiagnosticFilter::default();
-    filter
-        .disable_strict(disable)
-        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-    let text = read_checked_source(path)?;
-    let catalog = match locate(emacs) {
-        Ok(path) => catalog::cache_dir()
-            .ok()
-            .and_then(|cache| Catalog::cached(&path, &cache).ok().flatten()),
-        Err(err) if emacs.is_some() || err.kind() != io::ErrorKind::NotFound => return Err(err),
-        Err(_) => None,
+struct CheckOptions {
+    workspace_root: Option<PathBuf>,
+    emacs: Option<PathBuf>,
+    no_catalog: bool,
+    disable: Vec<String>,
+}
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn check_root(explicit: Option<&Path>, file: Option<&Path>) -> io::Result<Option<PathBuf>> {
+    if let Some(root) = explicit {
+        let real = fs::canonicalize(root).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("--workspace-root {}: {err}", root.display()),
+            )
+        })?;
+        if !real.is_dir() {
+            return Err(invalid(format!(
+                "--workspace-root must be a directory: {}",
+                root.display()
+            )));
+        }
+        return Ok(Some(real));
+    }
+    Ok(file
+        .and_then(Path::parent)
+        .and_then(|dir| project::workspace_ancestors(dir).next())
+        .map(Path::to_owned))
+}
+
+fn check_catalog(
+    options: &CheckOptions,
+    user: &UserConfig,
+    root: Option<&Path>,
+) -> io::Result<Option<Catalog>> {
+    if options.no_catalog {
+        return Ok(None);
+    }
+    let explicit = options.emacs.as_deref();
+    let configured = user.emacs_path.as_deref();
+    let emacs = match catalog::locate_emacs(explicit, configured, &excluded_roots(root)) {
+        Ok(emacs) => emacs,
+        Err(err) if err.kind() == io::ErrorKind::NotFound && explicit.or(configured).is_none() => {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
     };
-    Ok(json!({
+    catalog::cache_dir()
+        .and_then(|cache| Catalog::load_or_build(&emacs, &cache, false))
+        .map(|built| Some(built.catalog))
+        .map_err(|err| {
+            let hint = "pass --no-catalog to check without Emacs";
+            io::Error::new(err.kind(), format!("{}: {err}; {hint}", emacs.display()))
+        })
+}
+
+fn check_file(path: &Path, options: &CheckOptions) -> io::Result<Value> {
+    let mut disabled = DiagnosticFilter::default();
+    disabled.disable_static(&options.disable).map_err(invalid)?;
+    let text = read_checked_source(path)?;
+    let user = load_user_config()?;
+    let file = if path == Path::new("-") {
+        None
+    } else {
+        Some(fs::canonicalize(path)?)
+    };
+    let root = check_root(options.workspace_root.as_deref(), file.as_deref())?;
+    let catalog = check_catalog(options, &user, root.as_deref())?;
+    let environment = root.as_deref().map(|root| {
+        project::resolve(
+            root,
+            &project::Inputs {
+                user: &user,
+                emacs_version: catalog
+                    .as_ref()
+                    .map(|catalog| catalog.data.version.as_str()),
+                trusted: false,
+                emacs_load_path: None,
+            },
+        )
+    });
+    let mut notes = Vec::new();
+    let mut filter = match &environment {
+        Some(Environment {
+            diagnostics,
+            notes: found,
+            ..
+        }) => {
+            notes.extend_from_slice(found);
+            diagnostics.clone()
+        }
+        None => {
+            let mut filter = DiagnosticFilter::default();
+            filter.apply(&user.diagnostics, &mut notes, "config.toml");
+            filter
+        }
+    };
+    filter.merge(&disabled);
+    for note in notes {
+        eprintln!("elsmith: {}", printable(&note));
+    }
+    let uri = file
+        .or_else(|| root.map(|root| root.join("<stdin>")))
+        .and_then(|file| url::Url::from_file_path(file).ok())
+        .map_or_else(|| "untitled:check-file".to_owned(), String::from);
+    let mut report = json!({
         "File": path.to_string_lossy(),
         "LexicalBinding": elisp_header::lexical_cookie(&text).as_json(),
         "Lines": text.lines().count(),
         "Bytes": text.len(),
-        "Diagnostics": lsp::check_source_with_filter(&text, catalog.as_ref(), &filter),
-    }))
+    });
+    report["Diagnostics"] = json!(lsp::check_source(
+        text,
+        &uri,
+        catalog.as_ref(),
+        environment,
+        &filter
+    ));
+    Ok(report)
 }
 
 fn summary(catalog: &Catalog, cache: &Path) -> Value {
@@ -239,24 +352,35 @@ fn summary(catalog: &Catalog, cache: &Path) -> Value {
     })
 }
 
-fn load_configured_emacs() -> io::Result<Option<PathBuf>> {
+fn load_user_config() -> io::Result<UserConfig> {
     let dir = match trust::config_dir() {
         Ok(dir) => dir,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(UserConfig::default()),
         Err(err) => return Err(err),
     };
-    let config =
-        UserConfig::load(&dir).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    Ok(config.emacs_path)
+    UserConfig::load(&dir).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+/// The directories whose Emacs is never taken from PATH: the checked workspace, the current
+/// directory and the workspaces above it.
+fn excluded_roots(root: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = root.map(Path::to_owned).into_iter().collect();
+    if let Ok(current) = env::current_dir().and_then(fs::canonicalize) {
+        roots.extend(project::workspace_ancestors(&current).map(Path::to_owned));
+        if !trust::is_broad(&current) {
+            roots.push(current);
+        }
+    }
+    roots
 }
 
 fn locate(emacs: Option<&Path>) -> io::Result<PathBuf> {
     let configured = if emacs.is_some() {
         None
     } else {
-        load_configured_emacs()?
+        load_user_config()?.emacs_path
     };
-    catalog::locate_emacs(emacs, configured.as_deref(), &[])
+    catalog::locate_emacs(emacs, configured.as_deref(), &excluded_roots(None))
 }
 
 fn catalog_command(command: CatalogCommand) -> io::Result<Value> {
@@ -286,30 +410,122 @@ fn catalog_command(command: CatalogCommand) -> io::Result<Value> {
     }
 }
 
-fn display(output: Output, value: Value) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    match output {
-        Output::Json => writeln!(stdout, "{}", serde_json::to_string_pretty(&value)?),
-        Output::Text | Output::Table => {
-            let fields = value.as_object().expect("CLI output is an object");
-            let width = fields.keys().map(String::len).max().unwrap_or(0);
-            if matches!(output, Output::Table) {
-                writeln!(stdout, "{:<width$} | Value", "Field")?;
-                writeln!(stdout, "{}-+------", "-".repeat(width))?;
-            }
-            for (key, value) in fields {
-                let text = value
-                    .as_str()
-                    .map_or_else(|| value.to_string(), str::to_owned);
-                if matches!(output, Output::Table) {
-                    writeln!(stdout, "{key:<width$} | {text}")?;
-                } else {
-                    writeln!(stdout, "{key}\t{text}")?;
-                }
-            }
-            Ok(())
+/// `text` with its control characters escaped, so that a file cannot drive the terminal.
+fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
         }
     }
+    out
+}
+
+fn scalar(value: &Value) -> String {
+    value.as_str().map_or_else(|| value.to_string(), printable)
+}
+
+/// The one-based form of a zero-based LSP coordinate.
+fn one_based(value: &Value) -> String {
+    (value.as_u64().unwrap_or_default() + 1).to_string()
+}
+
+fn write_table(out: &mut impl Write, header: &[&str], rows: &[Vec<String>]) -> io::Result<()> {
+    let columns = &header[..header.len() - 1];
+    let widths: Vec<usize> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            rows.iter()
+                .map(|row| row[i].width())
+                .fold(name.width(), usize::max)
+        })
+        .collect();
+    let mut line = |cells: &[String], fill: &str, separator: &str| {
+        let (last, cells) = cells.split_last().expect("a row has cells");
+        for (cell, width) in cells.iter().zip(&widths) {
+            write!(
+                out,
+                "{cell}{}{separator}",
+                fill.repeat(width - cell.width())
+            )?;
+        }
+        writeln!(out, "{last}")
+    };
+    let names: Vec<String> = header.iter().map(|&name| name.to_owned()).collect();
+    let rule: Vec<String> = header.iter().map(|name| "-".repeat(name.width())).collect();
+    line(&names, " ", " | ")?;
+    line(&rule, "-", "-+-")?;
+    for row in rows {
+        line(row, " ", " | ")?;
+    }
+    Ok(())
+}
+
+fn display(output: Output, value: Value) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    if matches!(output, Output::Json) {
+        return writeln!(stdout, "{}", serde_json::to_string_pretty(&value)?);
+    }
+    let fields = value.as_object().expect("CLI output is an object");
+    let summary: Vec<Vec<String>> = fields
+        .iter()
+        .map(|(key, value)| {
+            let text = value
+                .as_array()
+                .map_or_else(|| scalar(value), |items| items.len().to_string());
+            vec![key.clone(), text]
+        })
+        .collect();
+    let items = |key: &str| value[key].as_array().map_or(&[][..], Vec::as_slice);
+    let (diagnostics, roots) = (items("Diagnostics"), items("Roots"));
+    if matches!(output, Output::Text) {
+        for row in &summary {
+            writeln!(stdout, "{}\t{}", row[0], row[1])?;
+        }
+        for root in roots {
+            writeln!(stdout, "{}", scalar(root))?;
+        }
+        for item in diagnostics {
+            writeln!(
+                stdout,
+                "{}:{}:{}: {}: {} [{}]",
+                scalar(&value["File"]),
+                one_based(&item["Line"]),
+                one_based(&item["Character"]),
+                scalar(&item["Severity"]),
+                scalar(&item["Message"]),
+                scalar(&item["Code"]),
+            )?;
+        }
+        return Ok(());
+    }
+    write_table(&mut stdout, &["Field", "Value"], &summary)?;
+    if !roots.is_empty() {
+        writeln!(stdout)?;
+        let rows: Vec<_> = roots.iter().map(|root| vec![scalar(root)]).collect();
+        write_table(&mut stdout, &["Root"], &rows)?;
+    }
+    if !diagnostics.is_empty() {
+        writeln!(stdout)?;
+        let rows: Vec<_> = diagnostics
+            .iter()
+            .map(|item| {
+                vec![
+                    one_based(&item["Line"]),
+                    one_based(&item["Character"]),
+                    scalar(&item["Severity"]),
+                    scalar(&item["Code"]),
+                    scalar(&item["Message"]),
+                ]
+            })
+            .collect();
+        let header = ["Line", "Column", "Severity", "Code", "Message"];
+        write_table(&mut stdout, &header, &rows)?;
+    }
+    Ok(())
 }
 
 fn parse() -> Result<Cli, clap::Error> {
@@ -371,12 +587,19 @@ fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
         }
         Command::Check(Check::CheckFile {
             file,
+            workspace_root,
             emacs,
+            no_catalog,
             fail_on,
             disable,
         }) => {
-            let report =
-                check_file(&file, emacs.as_deref(), &disable).map_err(classify_cli_error)?;
+            let options = CheckOptions {
+                workspace_root,
+                emacs,
+                no_catalog,
+                disable,
+            };
+            let report = check_file(&file, &options).map_err(classify_cli_error)?;
             if fail_on.is_some_and(|threshold| threshold.matches(&report["Diagnostics"])) {
                 exit_code = 1;
             }
@@ -387,7 +610,8 @@ fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
             let dir = trust::config_dir().map_err(classify_cli_error)?;
             let allowlist = match action {
                 Trust::ListRoots => trust::Allowlist::load(&dir),
-                Trust::AddRoot { path } => trust::Allowlist::add(&dir, &path),
+                Trust::AddRoot { path, force: false } => trust::Allowlist::add(&dir, &path),
+                Trust::AddRoot { path, force: true } => trust::Allowlist::add_forced(&dir, &path),
                 Trust::RemoveRoot { path } => trust::Allowlist::remove(&dir, &path),
             }
             .map_err(classify_cli_error)?;

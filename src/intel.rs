@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::analysis::{Analysis, Definition, Form, Role, Space, analyze, form_at_range, forms};
+use crate::analysis::{
+    Analysis, Definition, Form, Role, Space, analyze, form_at_range, forms, symbol_name,
+};
 use crate::catalog::{self, Catalog, Kind, LibraryDefinition, LibrarySummary, Source};
 use crate::document::Documents;
 use crate::navigation::{self, Lines};
@@ -100,6 +102,43 @@ fn symbol_char(c: char) -> bool {
             c,
             '(' | ')' | '[' | ']' | '"' | ';' | '\'' | '`' | ',' | '#'
         ))
+}
+
+/// The text that completes `prefix` to `name` and the text the client filters by when it differs.
+/// The reader of the file turns the completed text back into `name`.
+fn completion_surface(
+    name: &str,
+    prefix: &str,
+    shorthands: &[(String, String)],
+) -> Option<(String, Option<String>)> {
+    if name.is_empty() {
+        return None;
+    }
+    let literal = format!("#_{name}");
+    if prefix.starts_with("#_") {
+        return literal.starts_with(prefix).then_some((literal, None));
+    }
+    if shorthands.is_empty() {
+        return name.starts_with(prefix).then(|| (name.to_owned(), None));
+    }
+    let reads_as_name = |surface: &str| {
+        symbol_name(surface, shorthands).is_some_and(|(expanded, _)| expanded == name)
+    };
+    let short = shorthands.iter().find_map(|(short, long)| {
+        let surface = format!("{short}{}", name.strip_prefix(long.as_str())?);
+        (!surface.is_empty() && surface.starts_with(prefix) && reads_as_name(&surface))
+            .then_some(surface)
+    });
+    if let Some(short) = short {
+        return Some((short, None));
+    }
+    if !name.starts_with(prefix) {
+        return None;
+    }
+    if reads_as_name(name) {
+        return Some((name.to_owned(), None));
+    }
+    reads_as_name(&literal).then(|| (literal, Some(name.to_owned())))
 }
 
 pub fn string_value(literal: &str) -> String {
@@ -1744,6 +1783,13 @@ impl<'a> World<'a> {
             .take_while(|(_, c)| symbol_char(*c))
             .last()
             .map_or(offset, |(index, _)| index);
+        let prefix_start = if before[prefix_start..].starts_with('_') {
+            before[..prefix_start]
+                .strip_suffix('#')
+                .map_or(prefix_start, str::len)
+        } else {
+            prefix_start
+        };
         let prefix = &view.text[prefix_start..offset];
         let preceding = view.text[..prefix_start].chars().next_back();
         let quoted_function = view.text[..prefix_start].ends_with("#'");
@@ -1765,13 +1811,31 @@ impl<'a> World<'a> {
         } else {
             "variable"
         };
-        let mut items: BTreeMap<String, (u32, u32, &'static str, &'static str)> = BTreeMap::new();
+        struct Candidate {
+            name: String,
+            filter: Option<String>,
+            kind: u32,
+            rank: u32,
+            space: &'static str,
+            source: &'static str,
+        }
+        let shorthands: &[(String, String)] = if context == "keyword" {
+            &[]
+        } else {
+            &view.analysis.shorthands
+        };
+        let mut items: BTreeMap<String, Candidate> = BTreeMap::new();
         let mut add =
-            |label: &str, kind: u32, rank: u32, space: &'static str, source: &'static str| {
-                if label.starts_with(prefix) && !label.is_empty() {
-                    items
-                        .entry(label.to_owned())
-                        .or_insert((kind, rank, space, source));
+            |name: &str, kind: u32, rank: u32, space: &'static str, source: &'static str| {
+                if let Some((label, filter)) = completion_surface(name, prefix, shorthands) {
+                    items.entry(label).or_insert_with(|| Candidate {
+                        name: name.to_owned(),
+                        filter,
+                        kind,
+                        rank,
+                        space,
+                        source,
+                    });
                 }
             };
         let wants_functions = matches!(context, "function" | "quoted");
@@ -1893,21 +1957,29 @@ impl<'a> World<'a> {
         );
         let mut ordered: Vec<_> = items.into_iter().collect();
         ordered.sort_by(|a, b| {
-            a.1.1
-                .cmp(&b.1.1)
+            a.1.rank
+                .cmp(&b.1.rank)
                 .then(a.0.len().cmp(&b.0.len()))
                 .then(a.0.cmp(&b.0))
         });
         let list: Vec<Value> = ordered
             .into_iter()
             .take(COMPLETION_LIMIT)
-            .map(|(label, (kind, rank, space, source))| {
+            .map(|(label, candidate)| {
                 let mut item = json!({
                     "label": label,
-                    "kind": kind,
-                    "sortText": format!("{rank}{label}"),
-                    "data": {"uri": view.uri, "name": label, "space": space, "source": source},
+                    "kind": candidate.kind,
+                    "sortText": format!("{}{label}", candidate.rank),
+                    "data": {
+                        "uri": view.uri,
+                        "name": candidate.name,
+                        "space": candidate.space,
+                        "source": candidate.source,
+                    },
                 });
+                if let Some(filter) = candidate.filter {
+                    item["filterText"] = json!(filter);
+                }
                 if !defaults {
                     item["textEdit"] = json!({"range": edit_range, "newText": label});
                 }
@@ -2252,6 +2324,79 @@ mod tests {
                 .iter()
                 .any(|(name, _)| name == "err-var")
         );
+    }
+
+    #[test]
+    fn completion_inserts_text_that_the_shorthands_read_back_as_the_symbol() {
+        let shorthands = [
+            ("d-".to_owned(), "demo-".to_owned()),
+            ("de".to_owned(), "other-".to_owned()),
+        ];
+        let surface = |name: &str, prefix: &str| completion_surface(name, prefix, &shorthands);
+        let plain = |text: &str| Some((text.to_owned(), None));
+        assert_eq!(surface("demo-run", ""), plain("d-run"));
+        assert_eq!(surface("demo-run", "d-r"), plain("d-run"));
+        assert_eq!(
+            surface("demo-run", "demo-"),
+            Some(("#_demo-run".to_owned(), Some("demo-run".to_owned())))
+        );
+        assert_eq!(
+            surface("defun", "def"),
+            Some(("#_defun".to_owned(), Some("defun".to_owned())))
+        );
+        assert_eq!(surface("demo-run", "#_dem"), plain("#_demo-run"));
+        assert_eq!(surface("other-x", "de"), plain("dex"));
+        assert_eq!(surface("other-x", "oth"), plain("other-x"));
+        assert_eq!(surface("car", "c"), plain("car"));
+        assert_eq!(surface("car", "d"), None);
+        for (name, prefix) in [("demo-run", "demo-"), ("other-x", ""), ("defun", "")] {
+            let (text, _) = surface(name, prefix).unwrap();
+            assert_eq!(symbol_name(&text, &shorthands).unwrap().0, name);
+        }
+        assert_eq!(completion_surface("car", "c", &[]), plain("car"));
+
+        let text = "(defun demo-run () 1)\n(defun defx () 2)\n(d-)\n(def)\n(#_de)\n\
+                    ;; Local Variables:\n\
+                    ;; read-symbol-shorthands: ((\"d-\" . \"demo-\") (\"def\" . \"demo-f\"))\n\
+                    ;; End:\n";
+        let text = text.replace("defun defx", "defun #_defx");
+        let text = text.replace("(defun", "(#_defun");
+        let mut documents = Documents::default();
+        let uri = "file:///shorthand-completion.el";
+        documents.insert(uri.to_owned(), 1, text);
+        let world = World {
+            documents: &documents,
+            workspace: None,
+            catalog: None,
+            cache: None,
+            encoding: Encoding::Utf16,
+            client: &Value::Null,
+        };
+        let complete = |line: u32, character: u32| {
+            let position = serde_json::from_value(json!({"line": line, "character": character}));
+            world.completion(uri, position.unwrap())["items"].clone()
+        };
+        let short = complete(2, 3);
+        assert_eq!(short[0]["label"], "d-run");
+        assert_eq!(short[0]["textEdit"]["newText"], "d-run");
+        assert_eq!(short[0]["data"]["name"], "demo-run");
+        assert!(short[0].get("filterText").is_none());
+        let resolved = world.resolve_completion(short[0].clone(), false);
+        assert_eq!(resolved["detail"], "(demo-run)");
+        let collision = complete(3, 4);
+        assert_eq!(collision.as_array().unwrap().len(), 1);
+        assert_eq!(collision[0]["label"], "#_defx");
+        assert_eq!(collision[0]["filterText"], "defx");
+        assert_eq!(collision[0]["data"]["name"], "defx");
+        let literal = complete(4, 5);
+        let labels: Vec<_> = literal
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, ["#_defx", "#_demo-run"]);
+        assert_eq!(literal[0]["textEdit"]["range"]["start"]["character"], 1);
     }
 
     #[test]

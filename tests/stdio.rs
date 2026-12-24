@@ -122,7 +122,7 @@ fn works_without_emacs_and_workspace_settings_cannot_execute_a_process() {
         messages[0]["result"]["capabilities"]["positionEncoding"],
         "utf-16"
     );
-    assert_eq!(messages[1]["error"]["code"], -32601);
+    assert_eq!(messages[1]["error"]["code"], -32602);
     assert!(messages[2]["result"].is_null());
 }
 
@@ -176,6 +176,7 @@ fn file_check_and_trust_use_pascal_case_and_cli_exit_codes() {
         binary()
             .args(args)
             .current_dir(dir)
+            .env("PATH", "")
             .env("XDG_CONFIG_HOME", dir.join("config"))
             .env_remove("ELSMITH_CONFIG_DIR")
             .output()
@@ -394,6 +395,15 @@ fn file_check_accepts_stdin_and_optionally_fails_at_a_diagnostic_threshold() {
     );
     let bad_disable = run(warning, &["--disable", "no-such-code"]);
     assert_eq!(bad_disable.status.code(), Some(254));
+    for code in ["checkdoc", "bytecomp", "elsmith-package-lint"] {
+        let emacs_only = run(warning, &["--disable", code]);
+        assert_eq!(emacs_only.status.code(), Some(254), "{code}");
+        let stderr = String::from_utf8_lossy(&emacs_only.stderr);
+        assert!(
+            stderr.contains(code) && stderr.contains("comes from Emacs"),
+            "{stderr}"
+        );
+    }
     let invalid = run(&[0xff], &["--fail-on", "error"]);
     assert_eq!(invalid.status.code(), Some(254));
     assert!(invalid.stdout.is_empty());
@@ -553,5 +563,108 @@ fn cli_help_fail_closed_config_size_limit_and_lexical_trust_removal() {
         String::from_utf8_lossy(&missing_remove.stderr).contains("list-roots"),
         "{}",
         String::from_utf8_lossy(&missing_remove.stderr)
+    );
+}
+
+#[test]
+fn text_and_table_reports_give_each_diagnostic_and_root_a_line() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(temp.path()).unwrap();
+    let run = |args: &[&str]| {
+        let output = binary()
+            .args(args)
+            .current_dir(&dir)
+            .env("PATH", "")
+            .env("ELSMITH_CONFIG_DIR", dir.join("config"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let text = ";; -*- lexical-binding: t; -*-\n(let ((日本 1) (long-name 2)) nil)\n(let ((a\u{7f}b 3)) nil)\n";
+    fs::write(dir.join("sample.el"), text).unwrap();
+    let check = |format: &str| {
+        run(&[
+            "--output",
+            format,
+            "check",
+            "check-file",
+            "--file",
+            "sample.el",
+        ])
+    };
+    assert_eq!(
+        check("text"),
+        format!(
+            "Bytes\t{}\nDiagnostics\t3\nFile\tsample.el\nLexicalBinding\ttrue\nLines\t3\n\
+             sample.el:2:8: warning: Unused local variable `日本` [unused-local]\n\
+             sample.el:2:15: warning: Unused local variable `long-name` [unused-local]\n\
+             sample.el:3:8: warning: Unused local variable `a\\u{{7f}}b` [unused-local]\n",
+            text.len()
+        )
+    );
+    let table = check("table");
+    let (summary, diagnostics) = table.split_once("\n\n").unwrap();
+    assert!(
+        summary.starts_with("Field          | Value\n---------------+------\n"),
+        "{summary}"
+    );
+    assert!(summary.contains("\nDiagnostics    | 3\n"), "{summary}");
+    assert_eq!(
+        diagnostics,
+        "Line | Column | Severity | Code         | Message\n\
+         -----+--------+----------+--------------+--------\n\
+         2    | 8      | warning  | unused-local | Unused local variable `日本`\n\
+         2    | 15     | warning  | unused-local | Unused local variable `long-name`\n\
+         3    | 8      | warning  | unused-local | Unused local variable `a\\u{7f}b`\n"
+    );
+
+    fs::write(dir.join("sample.el"), "nil\n").unwrap();
+    assert!(check("text").starts_with("Bytes\t4\nDiagnostics\t0\n"));
+    assert!(!check("table").contains("Severity"));
+
+    let list = |format: &str| run(&["--output", format, "trust", "list-roots"]);
+    assert_eq!(list("text"), "Roots\t0\n");
+    for name in ["one", "two"] {
+        fs::create_dir(dir.join(name)).unwrap();
+        run(&["trust", "add-root", "--path", name]);
+    }
+    let (one, two) = (dir.join("one"), dir.join("two"));
+    let (one, two) = (one.display(), two.display());
+    assert_eq!(list("text"), format!("Roots\t2\n{one}\n{two}\n"));
+    assert_eq!(
+        list("table"),
+        format!("Field | Value\n------+------\nRoots | 2\n\nRoot\n----\n{one}\n{two}\n")
+    );
+}
+
+#[test]
+fn trusting_a_directory_that_contains_the_home_directory_requires_force() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let home = base.join("home/me");
+    fs::create_dir_all(home.join("project")).unwrap();
+    let add = |path: &Path, args: &[&str]| {
+        binary()
+            .args(["trust", "add-root", "--path"])
+            .arg(path)
+            .args(args)
+            .env("HOME", &home)
+            .env("ELSMITH_CONFIG_DIR", base.join("config"))
+            .output()
+            .unwrap()
+    };
+    for broad in [Path::new("/"), &base.join("home"), &home] {
+        let refused = add(broad, &[]);
+        assert_eq!(refused.status.code(), Some(254), "{}", broad.display());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("--force"));
+    }
+    assert!(!base.join("config/trusted-roots.toml").exists());
+    assert!(add(&home.join("project"), &[]).status.success());
+    let forced = add(&home, &["--force"]);
+    assert!(forced.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&forced.stdout).unwrap(),
+        json!({"Roots": [home, home.join("project")]})
     );
 }

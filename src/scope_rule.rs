@@ -192,16 +192,6 @@ pub fn binder(ns: Namespace, name: &str, id: usize) -> Entry {
     }
 }
 
-pub fn resolve(
-    lexical: bool,
-    globals: &[String],
-    chain: &[Entry],
-    ns: Namespace,
-    name: &str,
-) -> Resolution {
-    proved::resolve_symbol(lexical, globals.to_vec(), chain.to_vec(), ns, name)
-}
-
 pub(crate) fn resolve_owned(
     lexical: bool,
     globals: Vec<String>,

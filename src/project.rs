@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::analysis::{Form, forms};
 use crate::syntax::{Kind, Tree};
+use crate::trust;
 
 pub const DIAGNOSTIC_CODES: &[&str] = &[
     "syntax",
@@ -21,6 +22,22 @@ pub const DIAGNOSTIC_CODES: &[&str] = &[
     "checkdoc",
     "package-lint",
 ];
+
+/// The codes that only the Emacs job of the server reports.
+const EMACS_DIAGNOSTIC_CODES: &[&str] = &["byte-compile", "checkdoc", "package-lint"];
+
+const WORKSPACE_MARKERS: &[&str] = &["elsmith.toml", "Keg", "Eask", "Cask", ".git"];
+
+/// The ancestors of `dir`, nearest first and including `dir`, that hold a project marker.
+/// The filesystem root, the home directory and the parents of the home directory never count.
+pub fn workspace_ancestors(dir: &Path) -> impl Iterator<Item = &Path> {
+    dir.ancestors().filter(|dir| {
+        WORKSPACE_MARKERS
+            .iter()
+            .any(|marker| dir.join(marker).exists())
+            && !trust::is_broad(dir)
+    })
+}
 
 pub fn canonical_diagnostic_name(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -129,6 +146,25 @@ impl DiagnosticFilter {
             }
         }
         Ok(())
+    }
+
+    /// Like `disable_strict`, but rejects the codes that a static check never reports.
+    pub fn disable_static(&mut self, names: &[String]) -> Result<(), String> {
+        let emacs_only = names.iter().find(|raw| {
+            canonical_diagnostic_name(raw).is_some_and(|canon| canon.starts_with("elsmith-"))
+        });
+        if let Some(raw) = emacs_only {
+            let codes: Vec<_> = DIAGNOSTIC_CODES
+                .iter()
+                .filter(|code| !EMACS_DIAGNOSTIC_CODES.contains(code))
+                .copied()
+                .collect();
+            return Err(format!(
+                "Diagnostic `{raw}` comes from Emacs and is never part of a static check; expected one of: {}",
+                codes.join(", ")
+            ));
+        }
+        self.disable_strict(names)
     }
 
     pub fn merge(&mut self, other: &DiagnosticFilter) {

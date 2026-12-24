@@ -5,52 +5,26 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::analysis::{self, Analysis};
-use crate::elisp_header::{self, Header};
 use crate::position::{ContentChange, Edit, Encoding, apply_content_change};
 use crate::syntax::Tree;
 
 #[derive(Default)]
 pub(crate) struct Documents(HashMap<String, Document>);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Semantic {
-    Whole,
-    Range(usize, usize),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Invalidation {
-    pub syntax: (usize, usize),
-    pub semantic: Semantic,
-    pub full: bool,
-}
-
 pub(crate) struct Document {
     pub version: i32,
     pub text: String,
     pub tree: Tree,
-    header: Header,
     analysis: OnceLock<Analysis>,
-    pub invalidations: Vec<Invalidation>,
 }
-
-const MACRO_DEFINERS: &[&str] = &[
-    "defmacro",
-    "cl-defmacro",
-    "define-inline",
-    "defalias",
-    "pcase-defmacro",
-];
 
 impl Document {
     pub fn new(version: i32, text: String) -> Self {
         Self {
             version,
             tree: Tree::parse_str(&text),
-            header: elisp_header::lexical_cookie(&text),
             text,
             analysis: OnceLock::new(),
-            invalidations: Vec::new(),
         }
     }
 
@@ -59,32 +33,11 @@ impl Document {
             .get_or_init(|| analysis::analyze(&self.text, &self.tree))
     }
 
-    fn apply(&mut self, text: String, edit: Edit) -> Invalidation {
-        let removed = &self.text[edit.start..edit.old_end];
-        let removed_macro = MACRO_DEFINERS.iter().any(|head| removed.contains(head));
-        let old_shorthands = analysis::shorthands(&self.text);
-        let reparse = self
-            .tree
+    fn apply(&mut self, text: String, edit: Edit) {
+        self.tree
             .edit(text.as_bytes(), edit.start, edit.old_end, edit.new_end);
-        let header = elisp_header::lexical_cookie(&text);
-        let syntax = (reparse.restart, reparse.resumed.unwrap_or(text.len()));
-        let reparsed = &text[syntax.0..syntax.1];
-        let whole = header.cookie != self.header.cookie
-            || edit.start < self.header.extent
-            || removed_macro
-            || MACRO_DEFINERS.iter().any(|head| reparsed.contains(head))
-            || analysis::shorthands(&text) != old_shorthands;
         self.text = text;
-        self.header = header;
-        Invalidation {
-            syntax,
-            semantic: if whole {
-                Semantic::Whole
-            } else {
-                Semantic::Range(syntax.0, syntax.1)
-            },
-            full: reparse.full,
-        }
+        self.analysis.take();
     }
 }
 
@@ -123,6 +76,10 @@ struct Identifier {
 }
 
 impl Documents {
+    pub(crate) fn insert(&mut self, uri: String, version: i32, text: String) {
+        self.0.insert(uri, Document::new(version, text));
+    }
+
     pub(crate) fn open(&mut self, params: Value) -> Option<()> {
         let params: Params<Open> = serde_json::from_value(params).ok()?;
         let Open {
@@ -162,25 +119,19 @@ impl Documents {
         }
         if changes.len() == 1 {
             let (text, edit) = apply_content_change(&current.text, encoding, changes.pop()?)?;
-            let invalidation = current.apply(text, edit);
+            current.apply(text, edit);
             current.version = document.version;
-            current.analysis.take();
-            current.invalidations.clear();
-            current.invalidations.push(invalidation);
             return Some(());
         }
         let mut next = Document {
             version: document.version,
             text: current.text.clone(),
             tree: current.tree.clone(),
-            header: current.header,
             analysis: OnceLock::new(),
-            invalidations: Vec::new(),
         };
         for change in changes {
             let (text, edit) = apply_content_change(&next.text, encoding, change)?;
-            let invalidation = next.apply(text, edit);
-            next.invalidations.push(invalidation);
+            next.apply(text, edit);
         }
         *current = next;
         Some(())
@@ -251,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn sequential_changes_reparse_incrementally_and_separate_invalidation() {
+    fn sequential_changes_reparse_incrementally_and_reset_the_analysis() {
         let mut docs = Documents::default();
         let id = "file:///edit.el";
         let text =
@@ -269,23 +220,13 @@ mod tests {
         let document = docs.get(id).unwrap();
         assert_eq!(document.tree, Tree::parse_str(&document.text));
         assert!(document.text.contains("(defun b () 20)"));
-        let kinds: Vec<_> = document
-            .invalidations
-            .iter()
-            .map(|invalidation| invalidation.semantic == Semantic::Whole)
-            .collect();
-        assert_eq!(kinds, vec![false, false, false, true]);
-        let first = document.invalidations[0];
-        assert_eq!(first.syntax, (45, 60));
-        assert!(!first.full);
         assert!(!document.analysis().lexical);
         let macro_change = json!({"textDocument": {"uri": id, "version": 3}, "contentChanges": [
             {"range": range(1, 1, 6), "text": "defmacro"}
         ]});
         docs.change(macro_change, Encoding::Utf16).unwrap();
-        assert_eq!(
-            docs.get(id).unwrap().invalidations[0].semantic,
-            Semantic::Whole
-        );
+        let document = docs.get(id).unwrap();
+        assert_eq!(document.tree, Tree::parse_str(&document.text));
+        assert_eq!(document.analysis().definitions[0].kind, "defmacro");
     }
 }

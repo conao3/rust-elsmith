@@ -4,17 +4,33 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-parts.url = "github:hercules-ci/flake-parts";
+    flake-parts.inputs.nixpkgs-lib.follows = "nixpkgs";
     treefmt-nix.url = "github:numtide/treefmt-nix";
+    treefmt-nix.inputs.nixpkgs.follows = "nixpkgs";
     crane.url = "github:ipetkov/crane";
-    leanfran.url = "github:conao3/lean-leanfran";
-    leanfran.inputs.nixpkgs.follows = "nixpkgs";
+    leanfran = {
+      url = "github:conao3/lean-leanfran";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.flake-parts.follows = "flake-parts";
+      inputs.treefmt-nix.follows = "treefmt-nix";
+    };
     leankeel = {
       url = "github:conao3/rust-leankeel";
       inputs.nixpkgs.follows = "nixpkgs";
+      inputs.flake-parts.follows = "flake-parts";
+      inputs.treefmt-nix.follows = "treefmt-nix";
       inputs.leanfran.follows = "leanfran";
     };
-    touchstone.url = "github:conao3/rust-lsp-touchstone";
-    touchstone.inputs.nixpkgs.follows = "nixpkgs";
+    touchstone = {
+      url = "github:conao3/rust-lsp-touchstone";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.flake-parts.follows = "flake-parts";
+      inputs.treefmt-nix.follows = "treefmt-nix";
+      inputs.leankeel.follows = "leankeel";
+      inputs.lean-rs.inputs.flake-parts.follows = "flake-parts";
+      inputs.lean-rs.inputs.treefmt-nix.follows = "treefmt-nix";
+      inputs.lean-rs.inputs.aeneas.follows = "leanfran/aeneas";
+    };
     vow.url = "github:conao3/vow.el";
     vow.flake = false;
     vowls.url = "github:conao3/vowls.el";
@@ -30,7 +46,12 @@
         "aarch64-darwin"
       ];
       perSystem =
-        { pkgs, system, ... }:
+        {
+          config,
+          pkgs,
+          system,
+          ...
+        }:
         let
           inherit (pkgs) lib;
           craneLib = inputs.crane.mkLib pkgs;
@@ -54,12 +75,23 @@
             strictDeps = true;
             LEANFRAN_OFFLINE = "1";
           };
+          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
         in
         {
+          checks = {
+            package = config.packages.default;
+            clippy = craneLib.cargoClippy (
+              commonArgs
+              // {
+                inherit cargoArtifacts;
+                cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+              }
+            );
+          };
           packages.default = craneLib.buildPackage (
             commonArgs
             // {
-              cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+              inherit cargoArtifacts;
               meta = {
                 mainProgram = "elsmith";
                 license = lib.licenses.gpl3Plus;
