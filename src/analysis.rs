@@ -2104,9 +2104,9 @@ impl<'a> Walker<'a> {
                     for value in values {
                         let Some(items) = value.items() else { continue };
                         let nested = items.first().is_some_and(|first| {
-                            matches!(first, Form::List { .. }) && head == "use-package"
-                                || (matches!(first, Form::List { .. })
-                                    && !items.iter().any(|item| {
+                            matches!(first, Form::List { .. })
+                                && (head == "use-package"
+                                    || !items.iter().any(|item| {
                                         matches!(
                                             item,
                                             Form::Atom {

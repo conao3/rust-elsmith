@@ -1011,33 +1011,57 @@ pub fn check_source(
     environment: Option<project::Environment>,
     filter: &DiagnosticFilter,
 ) -> Vec<Value> {
-    let workspace = environment.map(|environment| Workspace::build(vec![environment], false));
-    let mut documents = Documents::default();
-    documents.insert(uri.to_owned(), 0, text);
-    let world = World {
-        documents: &documents,
-        workspace: workspace.as_ref(),
-        catalog,
-        cache: None,
-        encoding: crate::position::Encoding::Utf16,
-        client: &Value::Null,
-    };
-    let view = world.view(uri).expect("the document was inserted");
-    crate::diagnostics::collect_with_filter(&world, view, filter)
-        .0
-        .into_iter()
-        .map(|diagnostic| {
-            let item = diagnostic.value;
-            json!({
-                "Severity": if item["severity"] == 1 { "error" } else { "warning" },
-                "Source": item["source"],
-                "Code": item["code"],
-                "Line": item["range"]["start"]["line"],
-                "Character": item["range"]["start"]["character"],
-                "Message": item["message"]
+    CheckWorkspace::new(environment).check_source(text, uri, catalog, filter)
+}
+
+/// A shared, read-only index for checking successive documents.
+pub struct CheckWorkspace(Option<Workspace>);
+
+impl CheckWorkspace {
+    pub fn new(environment: Option<project::Environment>) -> Self {
+        Self(environment.map(|env| Workspace::build(vec![env], false)))
+    }
+
+    pub fn paths(environment: &project::Environment) -> io::Result<Vec<PathBuf>> {
+        crate::workspace::check_paths(environment)
+    }
+
+    pub fn check_source(
+        &self,
+        text: String,
+        uri: &str,
+        catalog: Option<&Catalog>,
+        filter: &DiagnosticFilter,
+    ) -> Vec<Value> {
+        let mut documents = Documents::default();
+        documents.insert(uri.to_owned(), 0, text);
+        let world = World {
+            documents: &documents,
+            workspace: self.0.as_ref(),
+            catalog,
+            cache: None,
+            encoding: crate::position::Encoding::Utf16,
+            client: &Value::Null,
+        };
+        let view = world.view(uri).expect("the document was inserted");
+        crate::diagnostics::collect_with_filter(&world, view, filter)
+            .0
+            .into_iter()
+            .map(|diagnostic| {
+                let item = diagnostic.value;
+                json!({
+                    "Severity": if item["severity"] == 1 { "error" } else { "warning" },
+                    "Source": item["source"],
+                    "Code": item["code"],
+                    "Line": item["range"]["start"]["line"],
+                    "Character": item["range"]["start"]["character"],
+                    "EndLine": item["range"]["end"]["line"],
+                    "EndCharacter": item["range"]["end"]["character"],
+                    "Message": item["message"]
+                })
             })
-        })
-        .collect()
+            .collect()
+    }
 }
 
 pub fn run(

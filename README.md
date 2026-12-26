@@ -142,6 +142,7 @@ Point your editor at `elsmith server run-server`. The server reserves stdout for
 
 ```text
 elsmith server run-server [--emacs PATH] [--log-file PATH] [--disable CODE]...
+elsmith check DIR [--format json|text|table|sarif] [--baseline FILE | --write-baseline FILE] [--emacs PATH | --no-catalog] [--fail-on error|warning] [--disable CODE]...
 elsmith check check-file --file PATH|- [--workspace-root DIR] [--emacs PATH | --no-catalog] [--fail-on error|warning] [--disable CODE]...
 elsmith catalog build-catalog [--emacs PATH] [--force]
 elsmith catalog show-catalog [--emacs PATH]
@@ -152,13 +153,32 @@ elsmith trust remove-root --path DIR
 
 Use `--output json|text|table` for CLI reports. JSON is the default. `text` prints one tab-separated line per field, then one line per trusted root or one `FILE:LINE:COLUMN: SEVERITY: MESSAGE [CODE]` line per diagnostic. `table` prints the fields and then the roots or diagnostics as aligned tables. In both formats, a list field shows its number of entries, lines and columns start at one, and control characters are escaped. `--debug` logs to stderr when no server log file is selected. `--version` prints the version, and a trailing `help` shows command help.
 
+### Project checks
+
+Run these commands from the repository root to record existing warnings and check subsequent revisions in CI.
+
+```sh
+elsmith check . --no-catalog --write-baseline warnings.json
+elsmith check . --no-catalog --baseline warnings.json --format sarif > results.sarif
+```
+
+`check DIR` uses DIR as the workspace root. It checks regular `.el` files recursively in sorted order, honoring nested `.gitignore` files and `ignored_paths` in `elsmith.toml`. It skips hidden entries, symlinks and compiled files. The workspace index includes resolved dependencies for symbol lookup. JSON reports contain a `Files` array of file reports with paths relative to DIR. Each source must be UTF-8 and at most 4 MiB.
+
+Directory checks return 1 on any unsuppressed warning or error. Use `--fail-on error` to fail only on errors. Both check commands accept the following options.
+
+- `--write-baseline FILE` atomically replaces FILE with a versioned JSON count of warning fingerprints after a complete scan. It prints all diagnostics and defaults to failing only on errors.
+- `--baseline FILE` suppresses recorded warnings and defaults to failing on any remaining warning or error. A fingerprint includes the reported path, code, message and trimmed source line. Moving a line preserves its match. Duplicate warnings consume one match each. Errors always appear. Use the same check options when creating and applying the baseline. Regenerate it after fixing warnings to remove stale entries.
+- `--format sarif` (also `--output sarif`) produces one SARIF 2.1.0 run with one-based UTF-16 columns and exclusive end positions. Use `check .` at the repository root for GitHub Code Scanning. The report is available even when findings cause exit status 1.
+
+### Single-file checks
+
 `check-file` reports `File`, `LexicalBinding`, `Lines`, `Bytes` and `Diagnostics`. `LexicalBinding` follows the cookie scanner of Emacs 31.1 `load`. The cookie must sit in a comment on the first line, or on the second line after a shebang. `nil` gives `false`, any other value gives `true`, and a missing cookie gives `null`. A `Local Variables:` entry for this setting produces a warning. In JSON, `Diagnostics` contains the static findings with zero-based UTF-16 positions.
 
 The check resolves symbols against the workspace index and applies the `[diagnostics]` settings of the user `config.toml` and the workspace `elsmith.toml`. `--workspace-root` names the workspace. Without it, the workspace is the nearest directory above the file with `elsmith.toml`, `Keg`, `Eask`, `Cask` or `.git`, except the filesystem root, the home directory and its parents. A file outside every workspace is checked by itself. Ignored settings are reported on stderr. The check never reads `EMACSLOADPATH`.
 
 `unbound-symbol` and the arity of built-in functions need the Emacs catalog. `check-file` finds Emacs as described in [Emacs catalog](#emacs-catalog) and builds the catalog when no valid cache exists. Without an Emacs installation, these checks are skipped. A failed catalog build is an error. For the same result on machines with and without Emacs, pass `--no-catalog`, which never starts Emacs.
 
-Input must be UTF-8 and at most 4 MiB. A file in another encoding, such as one with an old `coding:` cookie, exits with 254. Convert it to UTF-8 first. Use `--file -` to check standard input; the report uses `-` as the file name, and the input belongs to a workspace only with `--workspace-root`. By default, findings do not affect the exit status. For CI, `--fail-on error` returns 1 for any error, and `--fail-on warning` returns 1 for any warning or error. The report is printed in either case. Repeat `--disable CODE` to suppress specific static diagnostic codes. The Emacs codes `byte-compile`, `checkdoc` and `package-lint` exit with 254 here because `check-file` never reports them.
+Input must be UTF-8 and at most 4 MiB. A file in another encoding, such as one with an old `coding:` cookie, exits with 254. Convert it to UTF-8 first. Use `--file -` to check standard input; the report uses `-` as the file name, and the input belongs to a workspace only with `--workspace-root`. For a single file without baseline options, findings do not affect the default exit status. For CI, `--fail-on error` returns 1 for any error, and `--fail-on warning` returns 1 for any warning or error. The report is printed in either case. Repeat `--disable CODE` to suppress specific static diagnostic codes. The Emacs codes `byte-compile`, `checkdoc` and `package-lint` exit with 254 here because `check-file` never reports them.
 
 `build-catalog` and `show-catalog` report the Emacs path, version, cache file, standard library cache directory and the number of functions, primitives, special forms, macros, autoloads, variables, features and libraries. `build-catalog` also reports whether it reused the cache and how long it took. `show-catalog` exits with 254 when no catalog is cached.
 

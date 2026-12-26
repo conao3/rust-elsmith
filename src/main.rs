@@ -1,3 +1,5 @@
+mod report;
+
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -23,8 +25,8 @@ const MAX_CHECK_FILE_BYTES: usize = 4 * 1024 * 1024;
     disable_help_subcommand = true
 )]
 struct Cli {
-    /// Format CLI reports as JSON, line-oriented text, or ASCII tables.
-    #[arg(long, global = true, value_enum, default_value_t = Output::Json)]
+    /// Format CLI reports. SARIF is available for checks only.
+    #[arg(long, visible_alias = "format", global = true, value_enum, default_value_t = Output::Json)]
     output: Output,
     /// Write server diagnostic logs to standard error when --log-file is not set.
     #[arg(long, global = true)]
@@ -41,6 +43,8 @@ enum Output {
     Text,
     /// Aligned ASCII tables.
     Table,
+    /// SARIF 2.1.0 for code scanning.
+    Sarif,
 }
 
 #[derive(Subcommand)]
@@ -49,7 +53,6 @@ enum Command {
     #[command(subcommand)]
     Server(Server),
     /// Run static checks on Emacs Lisp files.
-    #[command(subcommand)]
     Check(Check),
     /// Build or inspect the cached Emacs symbol catalog.
     #[command(subcommand)]
@@ -96,9 +99,20 @@ enum Server {
     },
 }
 
+#[derive(clap::Args)]
+#[command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
+struct Check {
+    /// Project directory to index and check recursively.
+    #[arg(required = true)]
+    dir: Option<PathBuf>,
+    #[command(flatten)]
+    options: CheckOptions,
+    #[command(subcommand)]
+    command: Option<CheckCommand>,
+}
+
 #[derive(Subcommand)]
-#[command(disable_help_subcommand = true)]
-enum Check {
+enum CheckCommand {
     /// Check a single Emacs Lisp source file and print a static diagnostic report.
     CheckFile {
         /// Read PATH, or use - for standard input.
@@ -108,18 +122,8 @@ enum Check {
         /// with elsmith.toml, Keg, Eask, Cask or .git. Standard input has no default.
         #[arg(long, value_name = "DIR")]
         workspace_root: Option<PathBuf>,
-        /// Absolute path to the Emacs executable whose symbol catalog is loaded or built.
-        #[arg(long, value_name = "PATH")]
-        emacs: Option<PathBuf>,
-        /// Skip the Emacs catalog and the checks that need it.
-        #[arg(long, conflicts_with = "emacs")]
-        no_catalog: bool,
-        /// Print the report and exit 1 if diagnostics meet this severity.
-        #[arg(long, value_enum)]
-        fail_on: Option<CheckFailure>,
-        /// Suppress a static diagnostic code (repeatable), e.g. --disable unused-local.
-        #[arg(long = "disable", value_name = "CODE")]
-        disable: Vec<String>,
+        #[command(flatten)]
+        options: Box<CheckOptions>,
     },
 }
 
@@ -203,11 +207,26 @@ fn read_checked_source(path: &Path) -> io::Result<String> {
     })
 }
 
+#[derive(clap::Args)]
 struct CheckOptions {
-    workspace_root: Option<PathBuf>,
+    /// Absolute path to the Emacs executable whose symbol catalog is loaded or built.
+    #[arg(long, value_name = "PATH")]
     emacs: Option<PathBuf>,
+    /// Skip the Emacs catalog and the checks that need it.
+    #[arg(long, conflicts_with = "emacs")]
     no_catalog: bool,
+    /// Print the report and exit 1 if diagnostics meet this severity.
+    #[arg(long, value_enum)]
+    fail_on: Option<CheckFailure>,
+    /// Suppress a static diagnostic code (repeatable), e.g. --disable unused-local.
+    #[arg(long = "disable", value_name = "CODE")]
     disable: Vec<String>,
+    /// Suppress warnings recorded in FILE.
+    #[arg(long, value_name = "FILE", conflicts_with = "write_baseline")]
+    baseline: Option<PathBuf>,
+    /// Save the current warnings as a baseline.
+    #[arg(long, value_name = "FILE")]
+    write_baseline: Option<PathBuf>,
 }
 
 fn invalid(message: String) -> io::Error {
@@ -262,18 +281,32 @@ fn check_catalog(
         })
 }
 
-fn check_file(path: &Path, options: &CheckOptions) -> io::Result<Value> {
+fn check(check: Check, output: Output) -> io::Result<u8> {
+    let (file, root, options) = match check.command {
+        Some(CheckCommand::CheckFile {
+            file,
+            workspace_root,
+            options,
+        }) => {
+            let real = (file != Path::new("-"))
+                .then(|| fs::canonicalize(&file))
+                .transpose()?;
+            let root = check_root(workspace_root.as_deref(), real.as_deref())?;
+            (Some((file, real)), root, *options)
+        }
+        None => {
+            let dir = check.dir.expect("directory required by clap");
+            if !dir.is_dir() {
+                return Err(invalid(format!("expected a directory: {}", dir.display())));
+            }
+            (None, Some(fs::canonicalize(dir)?), check.options)
+        }
+    };
     let mut disabled = DiagnosticFilter::default();
     disabled.disable_static(&options.disable).map_err(invalid)?;
-    let text = read_checked_source(path)?;
+    let mut baseline = report::Baseline::load(options.baseline.as_deref())?;
     let user = load_user_config()?;
-    let file = if path == Path::new("-") {
-        None
-    } else {
-        Some(fs::canonicalize(path)?)
-    };
-    let root = check_root(options.workspace_root.as_deref(), file.as_deref())?;
-    let catalog = check_catalog(options, &user, root.as_deref())?;
+    let catalog = check_catalog(&options, &user, root.as_deref())?;
     let environment = root.as_deref().map(|root| {
         project::resolve(
             root,
@@ -307,24 +340,75 @@ fn check_file(path: &Path, options: &CheckOptions) -> io::Result<Value> {
     for note in notes {
         eprintln!("elsmith: {}", printable(&note));
     }
-    let uri = file
-        .or_else(|| root.map(|root| root.join("<stdin>")))
-        .and_then(|file| url::Url::from_file_path(file).ok())
-        .map_or_else(|| "untitled:check-file".to_owned(), String::from);
-    let mut report = json!({
-        "File": path.to_string_lossy(),
-        "LexicalBinding": elisp_header::lexical_cookie(&text).as_json(),
-        "Lines": text.lines().count(),
-        "Bytes": text.len(),
+    let project = file.is_none();
+    let paths = match file {
+        Some((path, real)) => vec![(path.clone(), path, real)],
+        None => {
+            let env = environment.as_ref().unwrap();
+            lsp::CheckWorkspace::paths(env)?
+                .into_iter()
+                .map(|path| {
+                    let relative = path.strip_prefix(&env.root).unwrap().to_owned();
+                    (relative, path.clone(), Some(path))
+                })
+                .collect()
+        }
+    };
+    let workspace = lsp::CheckWorkspace::new(environment);
+    let mut reports = Vec::new();
+    let threshold = options.fail_on.or_else(|| {
+        if options.write_baseline.is_some() {
+            Some(CheckFailure::Error)
+        } else if project || options.baseline.is_some() {
+            Some(CheckFailure::Warning)
+        } else {
+            None
+        }
     });
-    report["Diagnostics"] = json!(lsp::check_source(
-        text,
-        &uri,
-        catalog.as_ref(),
-        environment,
-        &filter
-    ));
-    Ok(report)
+    let mut failed = false;
+    for (name, path, real) in paths {
+        let name = name
+            .to_str()
+            .ok_or_else(|| invalid(format!("non-UTF-8 path: {}", path.display())))?;
+        let text = read_checked_source(&path)?;
+        let uri = real
+            .or_else(|| root.as_ref().map(|root| root.join("<stdin>")))
+            .and_then(|file| url::Url::from_file_path(file).ok())
+            .map_or_else(|| "untitled:check-file".to_owned(), String::from);
+        let mut report = json!({
+            "File": name,
+            "LexicalBinding": elisp_header::lexical_cookie(&text).as_json(),
+            "Lines": text.lines().count(),
+            "Bytes": text.len(),
+        });
+        let source =
+            (options.baseline.is_some() || options.write_baseline.is_some()).then(|| text.clone());
+        let mut diagnostics = workspace.check_source(text, &uri, catalog.as_ref(), &filter);
+        if let Some(source) = source {
+            baseline.apply(
+                name,
+                &source,
+                &mut diagnostics,
+                options.write_baseline.is_some(),
+            );
+        }
+        report["Diagnostics"] = Value::Array(diagnostics);
+        failed |= threshold.is_some_and(|t| t.matches(&report["Diagnostics"]));
+        reports.push(report);
+    }
+    if let Some(path) = options.write_baseline {
+        baseline.save(&path)?;
+    }
+    match output {
+        Output::Sarif => display(Output::Json, report::sarif(&reports))?,
+        Output::Json if project => display(output, json!({"Files": reports}))?,
+        _ => {
+            for report in reports {
+                display(output, report)?;
+            }
+        }
+    }
+    Ok(u8::from(failed))
 }
 
 fn summary(catalog: &Catalog, cache: &Path) -> Value {
@@ -530,18 +614,26 @@ fn display(output: Output, value: Value) -> io::Result<()> {
 
 fn parse() -> Result<Cli, clap::Error> {
     let mut args: Vec<OsString> = env::args_os().collect();
-    match Cli::try_parse_from(&args) {
-        Err(err)
-            if matches!(
+    let result = Cli::try_parse_from(&args);
+    if args.last().is_some_and(|arg| arg == "help") {
+        let help = match &result {
+            // A positional directory also accepts the trailing help token.
+            Ok(Cli {
+                command: Command::Check(check),
+                ..
+            }) => check.dir.as_deref() == Some(Path::new("help")),
+            Err(err) => matches!(
                 err.kind(),
                 ErrorKind::InvalidSubcommand | ErrorKind::UnknownArgument
-            ) && args.last().is_some_and(|arg| arg == "help") =>
-        {
-            *args.last_mut().expect("a trailing help token was checked") = "--help".into();
-            Cli::try_parse_from(args)
+            ),
+            _ => false,
+        };
+        if help {
+            *args.last_mut().unwrap() = "--help".into();
+            return Cli::try_parse_from(args);
         }
-        result => result,
     }
+    result
 }
 
 fn classify_cli_error(error: io::Error) -> (u8, io::Error) {
@@ -554,7 +646,9 @@ fn classify_cli_error(error: io::Error) -> (u8, io::Error) {
 }
 
 fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
-    let mut exit_code = 0;
+    if matches!(cli.output, Output::Sarif) && !matches!(cli.command, Command::Check(_)) {
+        return Err(classify_cli_error(invalid("SARIF requires check".into())));
+    }
     let value = match cli.command {
         Command::Server(Server::RunServer {
             emacs,
@@ -585,26 +679,7 @@ fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
             .map_err(|err| (255, err))?;
             return Ok(result as u8);
         }
-        Command::Check(Check::CheckFile {
-            file,
-            workspace_root,
-            emacs,
-            no_catalog,
-            fail_on,
-            disable,
-        }) => {
-            let options = CheckOptions {
-                workspace_root,
-                emacs,
-                no_catalog,
-                disable,
-            };
-            let report = check_file(&file, &options).map_err(classify_cli_error)?;
-            if fail_on.is_some_and(|threshold| threshold.matches(&report["Diagnostics"])) {
-                exit_code = 1;
-            }
-            report
-        }
+        Command::Check(args) => return check(args, cli.output).map_err(classify_cli_error),
         Command::Catalog(command) => catalog_command(command).map_err(classify_cli_error)?,
         Command::Trust(action) => {
             let dir = trust::config_dir().map_err(classify_cli_error)?;
@@ -619,7 +694,7 @@ fn run(cli: Cli) -> Result<u8, (u8, io::Error)> {
         }
     };
     display(cli.output, value).map_err(|err| (255, err))?;
-    Ok(exit_code)
+    Ok(0)
 }
 
 fn main() -> ExitCode {

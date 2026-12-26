@@ -397,6 +397,29 @@ fn is_elisp(path: &Path) -> bool {
             .is_some_and(|name| name.starts_with(".#") || name == ".dir-locals.el")
 }
 
+fn source_walk(root: &Path, ignored: Vec<PathBuf>) -> ignore::Walk {
+    ignore::WalkBuilder::new(root)
+        .require_git(false)
+        .filter_entry(move |entry| !ignored.iter().any(|path| entry.path().starts_with(path)))
+        .build()
+}
+
+/// Use the indexer's selection rules, but fail the check on incomplete traversal.
+pub(crate) fn check_paths(env: &Environment) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in source_walk(&env.root, env.ignored.clone()) {
+        let entry = entry.map_err(std::io::Error::other)?;
+        if let Some(error) = entry.error() {
+            return Err(std::io::Error::other(error.to_string()));
+        }
+        if entry.file_type().is_some_and(|kind| kind.is_file()) && is_elisp(entry.path()) {
+            paths.push(entry.into_path());
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
 impl Workspace {
     pub fn build(environments: Vec<Environment>, watch: bool) -> Self {
         let changes = Arc::new(Mutex::new(Changes::default()));
@@ -565,10 +588,7 @@ impl Workspace {
 
     fn walk(&mut self, root: &Path, env: usize) {
         let ignored = self.environments[env].ignored.clone();
-        let walker = ignore::WalkBuilder::new(root)
-            .require_git(false)
-            .filter_entry(move |entry| !ignored.iter().any(|path| entry.path().starts_with(path)))
-            .build();
+        let walker = source_walk(root, ignored);
         for entry in walker.flatten() {
             let path = entry.path();
             match entry.file_type() {
