@@ -638,7 +638,7 @@ impl DelayedEmacs {
              printf '%s %s %s\\n' \"$$\" \"$child\" \"$detached\" >> '{marker}'\n\
              printf '%s' '{result}' > result.json\n\
              wait \"$child\"\n",
-                shell = tool("sh").display(),
+                shell = tool("bash").display(),
                 cat = tool("cat").display(),
                 extracted = extracted.display(),
                 sleep = tool("sleep").display(),

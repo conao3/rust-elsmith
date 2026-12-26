@@ -122,32 +122,48 @@ impl FileIndex {
         let content_hash: [u8; 32] = Sha256::digest(&bytes).into();
         let exact = round_trips(&bytes);
         let text = String::from_utf8(bytes).ok()?;
+        Self::from_source(path, content_hash, &text, false, exact, dependency)
+    }
+
+    /// The spans of a compressed source do not address the file, so its index
+    /// holds the documentation itself.
+    fn from_source(
+        path: &Path,
+        content_hash: [u8; 32],
+        text: &str,
+        compressed: bool,
+        round_trips: bool,
+        dependency: bool,
+    ) -> Option<Self> {
         let uri = url::Url::from_file_path(path).ok()?.to_string();
-        let tree = Tree::parse_str(&text);
-        let analysis = analyze(&text, &tree);
-        let line_ranges: Vec<(usize, usize)> = position::line_ranges(&text).collect();
+        let tree = Tree::parse_str(text);
+        let analysis = analyze(text, &tree);
+        let line_ranges: Vec<(usize, usize)> = position::line_ranges(text).collect();
         let mut definitions: Vec<IndexedDefinition> = analysis
             .definitions
             .iter()
             .map(|definition| {
-                let (usage, doc_span) = definition_usage_and_doc_span(&text, &tree, definition);
+                let (usage, doc_span) = definition_usage_and_doc_span(text, &tree, definition);
+                let doc_inline = doc_span
+                    .filter(|_| compressed)
+                    .map(|(start, end)| string_value(&text[start..end]));
                 IndexedDefinition {
                     name: definition.name.clone(),
                     space: definition.space,
                     kind: definition.kind.clone(),
                     range: definition.range,
-                    full_range: IndexedRange::from_ranges(&text, &line_ranges, definition.range),
+                    full_range: IndexedRange::from_ranges(text, &line_ranges, definition.range),
                     selection: definition.selection,
                     selection_range: IndexedRange::from_ranges(
-                        &text,
+                        text,
                         &line_ranges,
                         definition.selection,
                     ),
                     origin: definition.origin.clone(),
                     declaration: definition.declaration,
                     usage,
-                    doc_span,
-                    doc_inline: None,
+                    doc_span: doc_span.filter(|_| !compressed),
+                    doc_inline,
                 }
             })
             .collect();
@@ -156,7 +172,7 @@ impl FileIndex {
         imports.shrink_to_fit();
         let mut shorthands = analysis.shorthands;
         shorthands.shrink_to_fit();
-        let mut indent_specs = extract_indentation_specs(&text, &tree);
+        let mut indent_specs = extract_indentation_specs(text, &tree);
         indent_specs.shrink_to_fit();
         Some(Self {
             uri,
@@ -166,7 +182,7 @@ impl FileIndex {
             imports,
             shorthands,
             indent_specs,
-            round_trips: exact,
+            round_trips,
             dependency,
         })
     }
@@ -182,62 +198,12 @@ impl FileIndex {
         }
         let bytes = fs::read(path).ok()?;
         let content_hash: [u8; 32] = Sha256::digest(&bytes).into();
-        let uri = url::Url::from_file_path(path).ok()?.to_string();
         if name.ends_with(".el.gz") {
             let text = read_library_text(path)?;
-            let tree = Tree::parse_str(&text);
-            let analysis = analyze(&text, &tree);
-            let line_ranges: Vec<(usize, usize)> = position::line_ranges(&text).collect();
-            let mut definitions: Vec<IndexedDefinition> = analysis
-                .definitions
-                .iter()
-                .map(|definition| {
-                    let (usage, doc_span) = definition_usage_and_doc_span(&text, &tree, definition);
-                    let doc_inline = doc_span.map(|(start, end)| string_value(&text[start..end]));
-                    IndexedDefinition {
-                        name: definition.name.clone(),
-                        space: definition.space,
-                        kind: definition.kind.clone(),
-                        range: definition.range,
-                        full_range: IndexedRange::from_ranges(
-                            &text,
-                            &line_ranges,
-                            definition.range,
-                        ),
-                        selection: definition.selection,
-                        selection_range: IndexedRange::from_ranges(
-                            &text,
-                            &line_ranges,
-                            definition.selection,
-                        ),
-                        origin: definition.origin.clone(),
-                        declaration: definition.declaration,
-                        usage,
-                        doc_span: None,
-                        doc_inline,
-                    }
-                })
-                .collect();
-            definitions.shrink_to_fit();
-            let mut imports = analysis.imports;
-            imports.shrink_to_fit();
-            let mut shorthands = analysis.shorthands;
-            shorthands.shrink_to_fit();
-            let mut indent_specs = extract_indentation_specs(&text, &tree);
-            indent_specs.shrink_to_fit();
-            return Some(Self {
-                uri,
-                path: path.to_owned(),
-                content_hash,
-                definitions,
-                imports,
-                shorthands,
-                indent_specs,
-                round_trips: false,
-                dependency: true,
-            });
+            return Self::from_source(path, content_hash, &text, true, false, true);
         }
         if name.ends_with(".elc") {
+            let uri = url::Url::from_file_path(path).ok()?.to_string();
             let (raw_defs, reqs) = summarize_elc(&bytes);
             let mut definitions: Vec<IndexedDefinition> = raw_defs
                 .into_iter()
@@ -358,6 +324,7 @@ pub struct Workspace {
     watcher: Option<RecommendedWatcher>,
     changes: Arc<Mutex<Changes>>,
     config_changed: bool,
+    touched: bool,
 }
 
 fn trim_allocator() {
@@ -387,6 +354,15 @@ fn dependency_stem_and_rank(path: &Path) -> Option<(&str, u8)> {
     } else {
         None
     }
+}
+
+/// The best file that still provides the library of a removed dependency file.
+fn remaining_sibling(removed: &Path) -> Option<PathBuf> {
+    let (stem, _) = dependency_stem_and_rank(removed)?;
+    [".el", ".el.gz", ".elc"]
+        .into_iter()
+        .map(|suffix| removed.with_file_name(format!("{stem}{suffix}")))
+        .find(|path| path.is_file())
 }
 
 fn is_elisp(path: &Path) -> bool {
@@ -458,6 +434,7 @@ impl Workspace {
             watcher,
             changes,
             config_changed: false,
+            touched: false,
         };
         for index in 0..workspace.environments.len() {
             let root = workspace.environments[index].root.clone();
@@ -687,6 +664,7 @@ impl Workspace {
             ),
             Err(_) => return 0,
         };
+        self.touched |= !changed.is_empty();
         let mut updated = 0;
         for path in changed {
             let dependency = path
@@ -747,6 +725,14 @@ impl Workspace {
             }
             if !path.is_file() {
                 updated += self.drop_subtree(&path);
+                if dependency
+                    && let Some(sibling) = remaining_sibling(&path)
+                    && !self.files.contains_key(&sibling)
+                    && let Some(file) = FileIndex::read_dependency(&sibling)
+                {
+                    self.insert_file(sibling, file);
+                    updated += 1;
+                }
                 continue;
             }
             let valid_dep = dependency
@@ -818,6 +804,11 @@ impl Workspace {
 
     pub(crate) fn take_config_changed(&mut self) -> bool {
         std::mem::take(&mut self.config_changed)
+    }
+
+    /// Whether files changed on disk since the last call, even if the index did not.
+    pub(crate) fn take_touched(&mut self) -> bool {
+        std::mem::take(&mut self.touched)
     }
 
     pub(crate) fn has_unindexed_sources(&self) -> bool {
@@ -1107,6 +1098,71 @@ mod tests {
         );
         assert!(file.may_mention("(d-fn 1)", "demo-fn"));
         assert!(!file.may_mention("(other-fn 1)", "demo-fn"));
+    }
+
+    #[test]
+    fn removing_a_dependency_source_indexes_the_remaining_sibling() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let gzip = |text: &str| {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(text.as_bytes()).unwrap();
+            encoder.finish().unwrap()
+        };
+        let source = "(defun dep-fn () \"Doc.\" 1)\n(provide 'lib)\n";
+        let compiled: &[u8] =
+            b";ELC\x17\0\0\0\n(defalias 'dep-fn #[0 \"\" [] 0])\n(provide 'lib)\n";
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let (project, dep) = (root.join("project"), root.join("dep"));
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&dep).unwrap();
+        fs::write(dep.join("lib.el"), source).unwrap();
+        fs::write(dep.join("lib.el.gz"), gzip(source)).unwrap();
+        fs::write(dep.join("lib.elc"), compiled).unwrap();
+        fs::write(project.join("own.el"), "(defun own-fn () 1)\n").unwrap();
+        fs::write(project.join("own.elc"), compiled).unwrap();
+        let env = || Environment {
+            root: project.clone(),
+            load_paths: vec![LoadPath {
+                path: dep.clone(),
+                source: "elsmith.toml",
+            }],
+            ..Environment::default()
+        };
+        let names = |workspace: &Workspace| -> Vec<PathBuf> {
+            workspace.files().map(|file| file.path.clone()).collect()
+        };
+        let mut workspace = Workspace::build(vec![env()], false);
+        for (removed, left) in [("lib.el", "lib.el.gz"), ("lib.el.gz", "lib.elc")] {
+            fs::remove_file(dep.join(removed)).unwrap();
+            workspace.mark_changed(dep.join(removed));
+            assert_eq!(workspace.refresh(), 2);
+            let file = workspace.files_defining("dep-fn").next().unwrap();
+            assert_eq!(file.path, dep.join(left));
+            assert!(file.dependency);
+            assert_eq!(
+                names(&workspace),
+                names(&Workspace::build(vec![env()], false))
+            );
+        }
+
+        // Removing a file that was not indexed leaves the better source alone.
+        fs::write(dep.join("lib.el"), source).unwrap();
+        workspace.mark_changed(dep.join("lib.el"));
+        assert_eq!(workspace.refresh(), 1);
+        fs::remove_file(dep.join("lib.elc")).unwrap();
+        workspace.mark_changed(dep.join("lib.elc"));
+        assert_eq!(workspace.refresh(), 0);
+        assert!(workspace.take_touched());
+        assert!(!workspace.take_touched());
+
+        // A project file has no compiled fallback.
+        fs::remove_file(project.join("own.el")).unwrap();
+        workspace.mark_changed(project.join("own.el"));
+        assert_eq!(workspace.refresh(), 1);
+        assert_eq!(names(&workspace), [dep.join("lib.el")]);
     }
 
     #[test]

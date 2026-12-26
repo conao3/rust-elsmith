@@ -18,6 +18,7 @@ elsmith is an Emacs Lisp language server. The executable synchronizes text over 
 ## Diagnostics
 
 - Keep static diagnostics and code actions in Rust. Both diagnostic delivery paths check the same Lean generation rule. Open epochs identify each open of a URI, even when the editor reuses its document version.
+- After an edit that keeps the ordered exported definitions of its buffer, check only that buffer and renew the generation and the code action snapshot of the others. Every other event, a change on disk, a pending load and a buffer with Emacs findings require a full check. Add any new cross-buffer input of a static diagnostic to `Export` in `src/lsp/diagnostics.rs`.
 - Use push diagnostics for clients without pull support. Cleared push findings require an empty array. Send pull refresh requests only when the client declares refresh support.
 - Start the Emacs diagnostic and macro expansion jobs only for allowlisted workspace roots and resolved dependency targets. Defer jobs while imported buffers differ from disk. Run one job at a time with a ten-second deadline.
 - Use structured Emacs callbacks and a fresh temporary source snapshot. Keep compiled files out of the workspace, disable Checkdoc autofixes and distinguish package-lint availability from its findings.

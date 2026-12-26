@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::elisp_header::{self, Cookie};
 use crate::scope_rule::{self, Entry, Namespace, Resolution, Site};
@@ -393,7 +393,8 @@ struct Walker<'a> {
     range: (usize, usize),
     scope_range: (usize, usize),
     out: Analysis,
-    sites: Option<(String, String, Vec<Site>)>,
+    /// Resolution sites, collected for the names that are already keys.
+    sites: HashMap<String, Vec<Site>>,
 }
 
 const LAMBDA_KEYWORDS: &[&str] = &[
@@ -424,7 +425,7 @@ impl<'a> Walker<'a> {
                 lexical,
                 ..Analysis::default()
             },
-            sites: None,
+            sites: HashMap::new(),
         }
     }
 
@@ -479,9 +480,7 @@ impl<'a> Walker<'a> {
         let Some(ns) = lean_namespace(space) else {
             return;
         };
-        if let Some((old, new, sites)) = &mut self.sites
-            && (name == old || name == new)
-        {
+        if let Some(sites) = self.sites.get_mut(name) {
             sites.push(Site {
                 chain: self.chain.iter().rev().cloned().collect(),
                 ns,
@@ -2482,6 +2481,44 @@ impl Analysis {
     }
 }
 
+/// Answers `Analysis::occurrence_at` without a scan of the whole file.
+pub(crate) struct OccurrenceIndex<'a> {
+    /// Occurrences in start order, each with its position in the file and the
+    /// largest end up to and including it.
+    entries: Vec<(&'a Occurrence, usize, usize)>,
+}
+
+impl<'a> OccurrenceIndex<'a> {
+    pub(crate) fn new(analysis: &'a Analysis) -> Self {
+        let mut entries: Vec<_> = analysis
+            .occurrences
+            .iter()
+            .enumerate()
+            .map(|(order, occurrence)| (occurrence, order, 0))
+            .collect();
+        entries.sort_by_key(|(occurrence, ..)| occurrence.start);
+        let mut furthest = 0;
+        for (occurrence, _, end) in &mut entries {
+            furthest = furthest.max(occurrence.end);
+            *end = furthest;
+        }
+        Self { entries }
+    }
+
+    pub(crate) fn at(&self, offset: usize) -> Option<&'a Occurrence> {
+        let after = self
+            .entries
+            .partition_point(|(occurrence, ..)| occurrence.start <= offset);
+        self.entries[..after]
+            .iter()
+            .rev()
+            .take_while(|(_, _, furthest)| offset <= *furthest)
+            .filter(|(occurrence, ..)| offset <= occurrence.end)
+            .min_by_key(|(occurrence, order, _)| (occurrence.end - occurrence.start, *order))
+            .map(|(occurrence, ..)| *occurrence)
+    }
+}
+
 pub fn can_rename_local(text: &str, tree: &Tree, offset: usize, new_name: &str) -> bool {
     let analysis = analyze(text, tree);
     let Some(target) = analysis.occurrence_at(offset) else {
@@ -2497,32 +2534,67 @@ pub(crate) fn can_rename_local_at(
     target: &Occurrence,
     new_name: &str,
 ) -> bool {
-    let Some(id) = target.binder else {
-        return false;
-    };
-    let binder = &analysis.binders[id];
-    if binder.dynamic
-        || analysis
-            .related(target)
-            .any(|occurrence| !occurrence.certain)
-    {
-        return false;
-    }
+    can_rename_locals(text, tree, analysis, &[(target, new_name)])[0]
+}
+
+/// Checks each rename on its own, but walks the file only once.
+pub(crate) fn can_rename_locals(
+    text: &str,
+    tree: &Tree,
+    analysis: &Analysis,
+    renames: &[(&Occurrence, &str)],
+) -> Vec<bool> {
+    let uncertain: HashSet<usize> = analysis
+        .occurrences
+        .iter()
+        .filter(|occurrence| !occurrence.certain)
+        .filter_map(|occurrence| occurrence.binder)
+        .collect();
+    let binders: Vec<Option<&Binder>> = renames
+        .iter()
+        .map(|(target, _)| {
+            let binder = &analysis.binders[target.binder?];
+            (!binder.dynamic && !uncertain.contains(&binder.id)).then_some(binder)
+        })
+        .collect();
     let lexical = analysis.lexical;
     let mut walker = Walker::new(text, lexical, analysis.shorthands.clone());
-    walker.sites = Some((binder.name.clone(), new_name.to_owned(), Vec::new()));
+    for (binder, (_, new_name)) in binders.iter().zip(renames) {
+        if let Some(binder) = binder {
+            for name in [binder.name.as_str(), new_name] {
+                walker.sites.entry(name.to_owned()).or_default();
+            }
+        }
+    }
+    if walker.sites.is_empty() {
+        return vec![false; renames.len()];
+    }
     let top = forms(tree);
     walker.register_top_level_macros(&top);
     for form in &top {
         walker.top_level(form);
     }
-    let (_, _, sites) = walker.sites.take().expect("sites were collected");
-    let globals: Vec<String> = [new_name, binder.name.as_str()]
+    binders
         .into_iter()
-        .filter(|name| walker.specials.contains(*name))
-        .map(str::to_owned)
-        .collect();
-    scope_rule::can_local_rename(lexical, &globals, id, new_name, sites)
+        .zip(renames)
+        .map(|(binder, &(_, new_name))| {
+            let Some(binder) = binder else {
+                return false;
+            };
+            let mut names = vec![new_name, binder.name.as_str()];
+            names.dedup();
+            let sites = names
+                .iter()
+                .flat_map(|name| walker.sites[*name].iter().cloned())
+                .collect();
+            let globals: Vec<String> = names
+                .into_iter()
+                .filter(|name| walker.specials.contains(*name))
+                .map(str::to_owned)
+                .collect();
+            scope_rule::can_local_rename(lexical, &globals, binder.id, new_name, sites)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2538,6 +2610,83 @@ mod tests {
             .nth(nth)
             .expect("the needle exists")
             .0
+    }
+
+    #[test]
+    fn occurrence_index_agrees_with_the_scan_at_every_offset() {
+        let mut texts: Vec<String> = ["tests/fixtures/sample.el", "tests/fixtures/scope"]
+            .iter()
+            .flat_map(|path| match std::fs::read_dir(path) {
+                Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+                Err(_) => vec![std::path::PathBuf::from(path)],
+            })
+            .filter(|path| path.extension().is_some_and(|extension| extension == "el"))
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        assert!(texts.len() > 1);
+        texts.push("(let ((a 1)) `(,a,a) (a)a'a)".into());
+        for text in texts {
+            let analysis = analysis(&text);
+            let index = OccurrenceIndex::new(&analysis);
+            for offset in 0..=text.len() + 1 {
+                let same = match (index.at(offset), analysis.occurrence_at(offset)) {
+                    (Some(a), Some(b)) => std::ptr::eq(a, b),
+                    (a, b) => a.is_none() && b.is_none(),
+                };
+                assert!(same, "offset {offset}");
+            }
+        }
+        // Nested and equal ranges: the smallest wins, then the first in file order.
+        let site = |start, end| Occurrence {
+            start,
+            end,
+            surface: String::new(),
+            name: String::new(),
+            space: Space::Value,
+            role: Role::Reference,
+            binder: None,
+            dynamic: false,
+            certain: true,
+        };
+        let nested = Analysis {
+            occurrences: [(4, 6), (0, 20), (4, 6), (2, 4), (12, 14), (0, 3)]
+                .map(|(start, end)| site(start, end))
+                .into(),
+            ..Analysis::default()
+        };
+        let index = OccurrenceIndex::new(&nested);
+        for offset in 0..=21 {
+            assert_eq!(
+                index.at(offset).map(std::ptr::from_ref),
+                nested.occurrence_at(offset).map(std::ptr::from_ref),
+                "offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn batched_renames_agree_with_single_renames() {
+        let text = ";; -*- lexical-binding: t -*-\n(defvar special 1)\n\
+                    (let ((a 1) (b 2)) (let ((_a 3) (special 4)) (list a b)))\n\
+                    (let ((a 1)) (let ((_b 2)) a))\n(lambda (b) (lambda (_b) b))\n";
+        let tree = Tree::parse_str(text);
+        let analysis = analyze(text, &tree);
+        let targets: Vec<(&Occurrence, String)> = analysis
+            .occurrences
+            .iter()
+            .flat_map(|site| {
+                let new = [format!("_{}", site.name), "special".into(), "z".into()];
+                new.map(|name| (site, name))
+            })
+            .collect();
+        let renames: Vec<_> = targets.iter().map(|(t, n)| (*t, n.as_str())).collect();
+        let batch = can_rename_locals(text, &tree, &analysis, &renames);
+        for (&(target, name), accepted) in renames.iter().zip(&batch) {
+            let single = can_rename_local_at(text, &tree, &analysis, target, name);
+            assert_eq!(*accepted, single, "{} to {name}", target.name);
+        }
+        assert!(batch.contains(&true) && batch.contains(&false));
+        assert!(can_rename_locals(text, &tree, &analysis, &[]).is_empty());
     }
 
     #[test]

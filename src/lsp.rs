@@ -355,6 +355,9 @@ impl<'a> Server<'a> {
                 workspace.mark_changed(path);
             }
             let updated = workspace.refresh();
+            if workspace.take_touched() {
+                self.diagnostics.check_all_on_edit();
+            }
             if workspace.take_config_changed() {
                 self.reload_environment = true;
                 self.diagnostic_config_changed();

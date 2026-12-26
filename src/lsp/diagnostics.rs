@@ -8,6 +8,7 @@ use crate::analysis::{Role, Space, forms};
 use crate::catalog::Kind;
 use crate::diagnostic_generation::{Generation, accept_diagnostics};
 use crate::diagnostics::{self, Action, Diagnostic};
+use crate::intel::definition_usage_and_doc_span;
 use crate::oracle::{Input, Job, Report};
 
 use serde_json::{Value, json};
@@ -17,7 +18,18 @@ type Response = Result<Value, (i32, &'static str)>;
 const CHANGED: (i32, &str) = (-32801, "The diagnostic snapshot has changed");
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(100);
 
+/// The part of a definition that diagnostics of other buffers can read.
+#[derive(PartialEq)]
+struct Export {
+    name: String,
+    space: Space,
+    kind: String,
+    declaration: bool,
+    usage: Option<String>,
+}
+
 struct DocumentReport {
+    exports: Option<Vec<Export>>,
     open_epoch: u64,
     generation: Option<Generation>,
     static_items: Vec<Diagnostic>,
@@ -31,6 +43,7 @@ struct DocumentReport {
 impl DocumentReport {
     fn new(open_epoch: u64) -> Self {
         Self {
+            exports: None,
             open_epoch,
             generation: None,
             static_items: Vec::new(),
@@ -91,6 +104,15 @@ pub(super) struct Diagnostics {
     expansion_cache: HashMap<(String, String), Value>,
     refresh_pending: Option<String>,
     refresh_dirty: bool,
+    check_all: bool,
+}
+
+impl Diagnostics {
+    /// Diagnostics also look at the file system, so a change on disk makes the
+    /// next edit check every open buffer.
+    pub(super) fn check_all_on_edit(&mut self) {
+        self.check_all = true;
+    }
 }
 
 fn file_path(uri: &str) -> Option<PathBuf> {
@@ -135,6 +157,7 @@ impl Server<'_> {
         self.diagnostics
             .docs
             .insert(uri.to_owned(), DocumentReport::new(epoch));
+        self.update_exports(uri);
         self.bump_dependencies(None);
     }
 
@@ -250,13 +273,70 @@ impl Server<'_> {
         self.update_static_diagnostics_for(None);
     }
 
+    /// Records the exported definitions of a buffer in file order and returns
+    /// whether they differ from the previous ones.
+    fn update_exports(&mut self, uri: &str) -> bool {
+        let exports = self.documents.get(uri).map(|document| {
+            let definitions = &document.analysis().definitions;
+            definitions
+                .iter()
+                .map(|definition| Export {
+                    name: definition.name.clone(),
+                    space: definition.space,
+                    kind: definition.kind.clone(),
+                    declaration: definition.declaration,
+                    usage: definition_usage_and_doc_span(
+                        &document.text,
+                        &document.tree,
+                        definition,
+                    )
+                    .0,
+                })
+                .collect()
+        });
+        let Some(report) = self.diagnostics.docs.get_mut(uri) else {
+            return true;
+        };
+        let changed = exports.is_none() || report.exports != exports;
+        report.exports = exports;
+        changed
+    }
+
+    /// Whether the last check of a buffer still holds after an edit of another
+    /// buffer that kept its exports. Every other event since that check, and any
+    /// Emacs finding, requires a new check.
+    fn unaffected(&self, uri: &str, generation: &Generation) -> bool {
+        self.diagnostics.docs.get(uri).is_some_and(|report| {
+            report.eval_items.is_empty()
+                && report.generation.as_ref()
+                    == Some(&Generation {
+                        dep_gen: (self.diagnostics.dependency - 1).into(),
+                        ..generation.clone()
+                    })
+        })
+    }
+
     fn update_static_diagnostics_for(&mut self, changed_uri: Option<&str>) {
+        let exports_changed = changed_uri.is_none_or(|uri| self.update_exports(uri));
+        let check_all = std::mem::take(&mut self.diagnostics.check_all)
+            || exports_changed
+            || self.reload_environment
+            || !self.loaders_ready();
         let mut uris: Vec<_> = self.diagnostics.docs.keys().cloned().collect();
         uris.sort();
         for uri in uris {
             let Some(generation) = self.generation(&uri) else {
                 continue;
             };
+            if !check_all && changed_uri != Some(uri.as_str()) && self.unaffected(&uri, &generation)
+            {
+                // A lazy code action stays bound to the generation that offered it.
+                let id = self.next_result();
+                let report = self.diagnostics.docs.get_mut(&uri).expect("open document");
+                report.action_id = id;
+                report.generation = Some(generation);
+                continue;
+            }
             let filter = self.diagnostic_filter(&uri);
             let Some(world) = self.world() else {
                 continue;
@@ -949,4 +1029,196 @@ fn call_range<'a>(text: &'a str, forms: &[crate::analysis::Form], head: usize) -
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lifecycle::Event;
+    use crate::lsp::{Loader, Options};
+    use crate::project::{Environment, LoadPath};
+    use crate::workspace::Workspace;
+
+    const HEADER: &str = ";;; -*- lexical-binding: t; -*-\n";
+
+    /// Marks the findings of a buffer. Only a new check removes the mark.
+    fn mark(server: &mut Server, uri: &str) {
+        let report = server.diagnostics.docs.get_mut(uri).unwrap();
+        report.static_items.push(Diagnostic {
+            value: json!({"code": "mark"}),
+            action: None,
+        });
+    }
+
+    fn unmark(server: &mut Server, uri: &str) -> bool {
+        let items = &mut server.diagnostics.docs.get_mut(uri).unwrap().static_items;
+        let before = items.len();
+        items.retain(|item| item.value["code"] != "mark");
+        items.len() != before
+    }
+
+    fn findings(server: &Server, uri: &str) -> (Vec<Value>, Vec<(String, Value)>) {
+        let report = &server.diagnostics.docs[uri];
+        assert!(accept_diagnostics(
+            server.generation(uri),
+            report.generation.clone().unwrap()
+        ));
+        (
+            report.items().into_iter().cloned().collect(),
+            report
+                .actions()
+                .map(|(_, _, action)| (action.title.clone(), action.edit.clone()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn an_edit_checks_other_buffers_exactly_when_they_can_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let provider = |body: &str| format!("{HEADER}{body}");
+        let start = "(defun lib-one (x) x)\n(provide 'lib)\n";
+        fs::write(root.join("lib.el"), provider(start)).unwrap();
+        let uri = |name: &str| {
+            url::Url::from_file_path(root.join(name))
+                .unwrap()
+                .to_string()
+        };
+        let (lib, user) = (uri("lib.el"), uri("user.el"));
+
+        let mut log = std::io::sink();
+        let mut server = Server::new(&mut log, Options::default());
+        server.config_dir = None;
+        server
+            .initialize(json!({"capabilities": {"textDocument": {"diagnostic": {}}}}))
+            .unwrap();
+        server.enter(Event::Initialized);
+        server.catalog = Loader::Ready(None);
+        let env = Environment {
+            root: root.clone(),
+            load_paths: vec![LoadPath {
+                path: root.clone(),
+                source: "Keg",
+            }],
+            ..Environment::default()
+        };
+        server.workspace = Loader::Ready(Workspace::build(vec![env], false));
+        server.reload_environment = false;
+        for (uri, text) in [
+            (&lib, provider(start)),
+            (
+                &user,
+                provider("(lib-one 1)\n(defun user-fn () (let ((lib-var 1)) (lib-two)))\n"),
+            ),
+        ] {
+            server.notify(
+                "textDocument/didOpen",
+                json!({"textDocument": {
+                    "uri": uri, "languageId": "emacs-lisp", "version": 1, "text": text
+                }}),
+            );
+        }
+        let first = findings(&server, &user);
+        assert_eq!(first.0.len(), 2, "{first:?}");
+
+        let mut version = 1;
+        let mut edit = |server: &mut Server, body: &str| {
+            version += 1;
+            server.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": {"uri": lib, "version": version},
+                    "contentChanges": [{"text": provider(body)}]
+                }),
+            );
+        };
+        // Each body follows the previous one. `checked` tells whether an export changed.
+        for (name, body, checked) in [
+            (
+                "body",
+                "(defun lib-one (x) (list x))\n(provide 'lib)\n",
+                false,
+            ),
+            (
+                "offsets and documentation",
+                "\n;; Moved.\n(defun lib-one (x) \"Doc.\" (list x))\n(provide 'lib)\n",
+                false,
+            ),
+            (
+                "arity",
+                "(defun lib-one (x y) (list x y))\n(provide 'lib)\n",
+                true,
+            ),
+            (
+                "macro",
+                "(defmacro lib-one (x y) (list x y))\n(provide 'lib)\n",
+                true,
+            ),
+            (
+                "rename",
+                "(defmacro lib-two (x y) (list x y))\n(provide 'lib)\n",
+                true,
+            ),
+            (
+                "function",
+                "(defun lib-two (x y) (list x y))\n(provide 'lib)\n",
+                true,
+            ),
+            (
+                "feature",
+                "(defun lib-two (x y) (list x y))\n(provide 'other)\n",
+                true,
+            ),
+            (
+                "defvar",
+                "(defun lib-two (x y) (list x y))\n(defvar lib-var 1)\n(provide 'lib)\n",
+                true,
+            ),
+            (
+                "order",
+                "(defvar lib-var 1)\n(defun lib-two (x y) (list x y))\n(provide 'lib)\n",
+                true,
+            ),
+            (
+                "declaration",
+                "(defvar lib-var 1)\n(declare-function lib-two \"x\" (x y))\n(provide 'lib)\n",
+                true,
+            ),
+            ("removal", "(provide 'lib)\n", true),
+        ] {
+            mark(&mut server, &user);
+            let before = server.diagnostics.docs[&user].action_id;
+            edit(&mut server, body);
+            assert_eq!(unmark(&mut server, &user), !checked, "{name}");
+            assert_ne!(server.diagnostics.docs[&user].action_id, before, "{name}");
+            let incremental = findings(&server, &user);
+            server.update_static_diagnostics();
+            assert_eq!(incremental, findings(&server, &user), "{name}");
+        }
+        assert_ne!(findings(&server, &user), first);
+
+        // Emacs findings expire with the edit, so their buffer is checked.
+        mark(&mut server, &user);
+        let report = server.diagnostics.docs.get_mut(&user).unwrap();
+        report.eval_items.push(json!({"code": "emacs"}));
+        edit(&mut server, "\n(provide 'lib)\n");
+        assert!(!unmark(&mut server, &user));
+        assert!(server.diagnostics.docs[&user].eval_items.is_empty());
+
+        // A change on disk or a pending reload checks every buffer.
+        mark(&mut server, &user);
+        server.diagnostics.check_all_on_edit();
+        edit(&mut server, "\n\n(provide 'lib)\n");
+        assert!(!unmark(&mut server, &user));
+        mark(&mut server, &user);
+        server.reload_environment = true;
+        edit(&mut server, "\n(provide 'lib)\n");
+        assert!(!unmark(&mut server, &user));
+        server.reload_environment = false;
+        for method in ["textDocument/didSave", "textDocument/didClose"] {
+            mark(&mut server, &user);
+            server.notify(method, json!({"textDocument": {"uri": lib}}));
+            assert!(!unmark(&mut server, &user), "{method}");
+        }
+    }
 }

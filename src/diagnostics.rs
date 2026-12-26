@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use crate::analysis::{Role, Space, can_rename_local_at, forms};
+use crate::analysis::{OccurrenceIndex, Role, Space, can_rename_locals, forms};
 use crate::elisp_header::{Cookie, lexical_cookie};
 use crate::intel::{View, World};
 use crate::navigation::Lines;
@@ -182,6 +182,7 @@ pub(crate) fn collect_with_filter<'a>(
         .filter(|site| site.role != Role::Binding)
         .filter_map(|site| site.binder)
         .collect();
+    let index = OccurrenceIndex::new(view.analysis);
     let open_views = world.open_views();
     let open_paths = world.open_paths();
     let mut libraries = None;
@@ -211,6 +212,7 @@ pub(crate) fn collect_with_filter<'a>(
             }
         }
         if !loose_uncertain {
+            let mut renames = Vec::new();
             for binder in &view.analysis.binders {
                 let idx = top_spans.partition_point(|&(_, end)| end <= binder.start);
                 if top_spans.get(idx).is_none_or(|&(start, end)| {
@@ -232,12 +234,12 @@ pub(crate) fn collect_with_filter<'a>(
                 {
                     continue;
                 }
-                let mut item = warning(
+                out.push(warning(
                     &lines,
                     (binder.start, binder.end),
                     "unused-local",
                     format!("Unused local variable `{}`", binder.name),
-                );
+                ));
                 let replacement = format!("_{}", binder.name);
                 if view.text.get(binder.start..binder.end) == Some(binder.name.as_str())
                     && view.analysis.shorthands.is_empty()
@@ -248,29 +250,29 @@ pub(crate) fn collect_with_filter<'a>(
                         &open_paths,
                         &mut libraries,
                     )
-                    && view
-                        .analysis
-                        .occurrence_at(binder.start)
-                        .is_some_and(|target| {
-                            can_rename_local_at(
-                                view.text,
-                                view.tree,
-                                view.analysis,
-                                target,
-                                &replacement,
-                            )
-                        })
+                    && let Some(target) = index.at(binder.start)
                 {
-                    item.action = Some(Action {
-                        title: format!("Rename `{}` to `{replacement}`", binder.name),
-                        kind: "quickfix",
-                        edit: json!([{
-                            "range": lines.range(binder.start, binder.end),
-                            "newText": replacement,
-                        }]),
-                    });
+                    renames.push((out.len() - 1, binder, target, replacement));
                 }
-                out.push(item);
+            }
+            let targets: Vec<_> = renames
+                .iter()
+                .map(|(_, _, target, replacement)| (*target, replacement.as_str()))
+                .collect();
+            let accepted = can_rename_locals(view.text, view.tree, view.analysis, &targets);
+            for ((item, binder, _, replacement), _) in renames
+                .iter()
+                .zip(accepted)
+                .filter(|(_, accepted)| *accepted)
+            {
+                out[*item].action = Some(Action {
+                    title: format!("Rename `{}` to `{replacement}`", binder.name),
+                    kind: "quickfix",
+                    edit: json!([{
+                        "range": lines.range(binder.start, binder.end),
+                        "newText": replacement,
+                    }]),
+                });
             }
         }
     }
@@ -367,7 +369,7 @@ pub(crate) fn collect_with_filter<'a>(
     let mut arities = HashMap::new();
     for items in calls {
         let range = items[0].range();
-        let Some(site) = view.analysis.occurrence_at(range.0).filter(|site| {
+        let Some(site) = index.at(range.0).filter(|site| {
             site.start == range.0
                 && site.space == Space::Function
                 && site.role == Role::Reference
