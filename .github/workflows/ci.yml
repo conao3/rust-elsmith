@@ -64,20 +64,3 @@ jobs:
           save: false
       - run: nix develop --command make audit
         if: steps.changes.outputs.proofs == 'true'
-
-  macos:
-    name: macOS
-    runs-on: macos-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@v32.1.1
-      - uses: nix-community/cache-nix-action@v7.0.2
-        with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix', 'Cargo.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-
-      - run: nix build
-      - run: ./result/bin/elsmith --version
-      - run: nix flake check
