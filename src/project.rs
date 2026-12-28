@@ -18,6 +18,12 @@ pub const DIAGNOSTIC_CODES: &[&str] = &[
     "unbound-symbol",
     "arity",
     "emacs-version-requirement",
+    "key-binding-convention",
+    "naming-convention",
+    "package-header-convention",
+    "loading-convention",
+    "mode-and-custom-convention",
+    "programming-convention",
     "byte-compile",
     "checkdoc",
     "package-lint",
@@ -48,6 +54,12 @@ pub fn canonical_diagnostic_name(raw: &str) -> Option<&'static str> {
         "unbound-symbol" => Some("unbound-symbol"),
         "arity" => Some("arity"),
         "emacs-version-requirement" => Some("emacs-version-requirement"),
+        "key-binding-convention" => Some("key-binding-convention"),
+        "naming-convention" => Some("naming-convention"),
+        "package-header-convention" => Some("package-header-convention"),
+        "loading-convention" => Some("loading-convention"),
+        "mode-and-custom-convention" => Some("mode-and-custom-convention"),
+        "programming-convention" => Some("programming-convention"),
         "byte-compile" | "bytecomp" | "elsmith-bytecomp" => Some("elsmith-bytecomp"),
         "checkdoc" | "elsmith-checkdoc" => Some("elsmith-checkdoc"),
         "package-lint" | "elsmith-package-lint" => Some("elsmith-package-lint"),
@@ -279,6 +291,8 @@ pub struct Environment {
     pub ignored: Vec<PathBuf>,
     pub diagnostics: DiagnosticFilter,
     pub notes: Vec<String>,
+    /// The packages that `Keg`, `Eask` and `Cask` declare.
+    pub packages: Vec<String>,
 }
 
 impl Environment {
@@ -578,6 +592,8 @@ pub fn resolve(root: &Path, inputs: &Inputs) -> Environment {
             "Eask" => "Eask",
             _ => "Cask",
         };
+        env.packages
+            .extend(crate::package::manifest_packages(&text));
         if file == "Eask" {
             for path in eask_load_paths(&text) {
                 push(&mut env, root.join(path), source);

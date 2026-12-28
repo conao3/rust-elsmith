@@ -837,7 +837,10 @@ impl Server<'_> {
                             .get(&running.uri)
                             .expect("accepted open document");
                         let world = self.world().expect("initialized session");
-                        let items = oracle.diagnostics(&doc.text, world.encoding, &filter);
+                        let view = world.view(&running.uri).expect("accepted open document");
+                        let conventions = diagnostics::conventions(&world, view, &filter);
+                        let items =
+                            oracle.diagnostics(&doc.text, world.encoding, &filter, &conventions);
                         let id = self.next_result();
                         let report = self
                             .diagnostics

@@ -48,7 +48,11 @@ nix run github:conao3/rust-elsmith -- --output text check check-file --file foo.
 
 ```elisp
 ;;; foo.el --- Demo package -*- lexical-binding: t; -*-
+;; Version: 1.0
 ;; Package-Requires: ((emacs "26.1"))
+;; URL: https://example.com/foo
+;;; Commentary:
+;; Paths for foo.
 ;;; Code:
 (defun foo-path (dir file)
   "Return the path of FILE in DIR."
@@ -58,15 +62,19 @@ nix run github:conao3/rust-elsmith -- --output text check check-file --file foo.
 ```
 
 ```text
-foo.el:6:4: warning: `file-name-concat` needs Emacs 28.1, but Package-Requires declares 26.1 [emacs-version-requirement]
-foo.el:6:26: warning: `foo-lib-title` comes from feature `foo-lib` [missing-require]
+foo.el:10:4: warning: `file-name-concat` needs Emacs 28.1, but Package-Requires declares 26.1 [emacs-version-requirement]
+foo.el:10:26: warning: `foo-lib-title` comes from feature `foo-lib` [missing-require]
 ```
 
 **After**: update `Package-Requires` and accept the editor quick fix to insert `(require 'foo-lib)`. Diagnostics drop to zero.
 
 ```elisp
 ;;; foo.el --- Demo package -*- lexical-binding: t; -*-
+;; Version: 1.0
 ;; Package-Requires: ((emacs "28.1"))
+;; URL: https://example.com/foo
+;;; Commentary:
+;; Paths for foo.
 ;;; Code:
 (require 'foo-lib)
 (defun foo-path (dir file)
@@ -85,7 +93,7 @@ foo.el:6:26: warning: `foo-lib-title` comes from feature `foo-lib` [missing-requ
 | Navigation | Definitions, declarations, references across open buffers, workspace files, and the Emacs catalog; document symbols, highlights, folding, and selection ranges |
 | Completion and help | Context-aware completion (with `additionalTextEdits` auto-`require` and `read-symbol-shorthands` support), hover docstrings, and signature help |
 | Semantic display | Full, delta, and range semantic tokens based on Emacs 31.1 `elisp-scope`, parameter-name inlay hints, and workspace symbol search |
-| Diagnostics and fixes | Static diagnostics (`syntax`, `arity`, `unbound-symbol`, `missing-require`, `unused-local`, `emacs-version-requirement`), quick fixes, SARIF/baseline CI checks, plus optional trusted-workspace byte-compile, Checkdoc, `package-lint`, and macro expansion |
+| Diagnostics and fixes | Static diagnostics (`syntax`, `arity`, `unbound-symbol`, `missing-require`, `unused-local`, `emacs-version-requirement`), Emacs Lisp [convention checks](docs/reference.md#conventions) for keys, names, package headers, loading, modes, options and style, quick fixes, SARIF/baseline CI checks, plus optional trusted-workspace byte-compile, Checkdoc, `package-lint`, and macro expansion |
 | Rename and calls | Capture-checked lexical renames, workspace function renames, and incoming/outgoing call hierarchy |
 | Formatting | Document, range, and on-type indentation matching Emacs 31.1 rules and static `(declare (indent N))` |
 

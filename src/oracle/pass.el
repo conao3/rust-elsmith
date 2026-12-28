@@ -50,7 +50,8 @@
                 (save-excursion
                   (goto-char (point-min))
                   (forward-line (1- line))
-                  (move-to-column column)
+                  ;; package-lint counts characters, not display columns.
+                  (forward-char (min column (- (line-end-position) (point))))
                   (push (elsmith--finding "elsmith-package-lint"
                                           (elsmith--point (point)) nil text level)
                         findings))))

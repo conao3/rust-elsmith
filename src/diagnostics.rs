@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 
 use crate::analysis::{OccurrenceIndex, Role, Space, can_rename_locals, forms};
+use crate::convention;
 use crate::elisp_header::{Cookie, lexical_cookie};
 use crate::intel::{View, World};
 use crate::navigation::Lines;
@@ -174,6 +175,7 @@ pub(crate) fn collect_with_filter<'a>(
         kind: "refactor.rewrite",
         edit: json!([header_edit(view.text, &lines, "t")]),
     });
+    let footer_found = footer.is_some();
     out.extend(footer);
     let references: HashSet<_> = view
         .analysis
@@ -414,6 +416,22 @@ pub(crate) fn collect_with_filter<'a>(
             ));
         }
     }
+    for finding in convention::check(
+        world.workspace,
+        view,
+        &index,
+        &all,
+        syntax_valid,
+        footer_found,
+        filter,
+    ) {
+        out.push(warning(
+            &lines,
+            (finding.start, finding.end),
+            finding.code,
+            finding.message,
+        ));
+    }
     out.retain(|item| {
         item.value["code"]
             .as_str()
@@ -424,6 +442,24 @@ pub(crate) fn collect_with_filter<'a>(
         (start["line"].as_u64(), start["character"].as_u64())
     });
     (out, header)
+}
+
+/// The convention findings that replace package-lint's.
+pub(crate) fn conventions(
+    world: &World<'_>,
+    view: View<'_>,
+    filter: &DiagnosticFilter,
+) -> Vec<convention::Finding> {
+    let index = OccurrenceIndex::new(view.analysis);
+    convention::check(
+        world.workspace,
+        view,
+        &index,
+        &forms(view.tree),
+        view.tree.errors() == 0,
+        false,
+        filter,
+    )
 }
 
 fn arity(usage: &str) -> Option<(usize, Option<usize>)> {

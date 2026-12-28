@@ -174,7 +174,7 @@ fn strip_cr(line: &str) -> &str {
 }
 
 /// `^;;;;* \(Code\):[ \t]*$` from `lm-get-header-re` with `case-fold-search`.
-fn code_marker(line: &str) -> bool {
+pub(crate) fn code_marker(line: &str) -> bool {
     let Some(rest) = line.strip_prefix(";;;") else {
         return false;
     };
@@ -187,10 +187,10 @@ fn code_marker(line: &str) -> bool {
         .is_some_and(|_| rest[6..].trim_start_matches([' ', '\t']).is_empty())
 }
 
-/// The value of a `Package-Requires` header line as `lm-header` reads it.
+/// The value of the header line `name` as `lm-header` reads it, in any case.
 /// `Some(None)` marks a header line whose value is empty, which ends the
 /// search without a value.
-fn header_value(line: &str) -> Option<Option<&str>> {
+pub(crate) fn header_value<'t>(line: &'t str, name: &str) -> Option<Option<&'t str>> {
     let rest = line.trim_start_matches(';');
     if rest.len() == line.len() {
         return None;
@@ -205,14 +205,13 @@ fn header_value(line: &str) -> Option<Option<&str>> {
         Some(after) => (true, after),
         None => (false, after),
     };
-    const NAME: &str = "package-requires";
     if !after
-        .get(..NAME.len())
-        .is_some_and(|name| name.eq_ignore_ascii_case(NAME))
+        .get(..name.len())
+        .is_some_and(|found| found.eq_ignore_ascii_case(name))
     {
         return None;
     }
-    let value = after[NAME.len()..]
+    let value = after[name.len()..]
         .trim_start_matches([' ', '\t'])
         .strip_prefix(':')?
         .trim_start_matches([' ', '\t']);
@@ -226,7 +225,7 @@ fn header_value(line: &str) -> Option<Option<&str>> {
 
 /// A continuation line of `lm-header-multiline`:
 /// `^;+\(\t\|[\t\s]\{2,\}\)\(.+\)`.
-fn continuation(line: &str) -> Option<&str> {
+pub(crate) fn continuation(line: &str) -> Option<&str> {
     let rest = line.trim_start_matches(';');
     if rest.len() == line.len() {
         return None;
@@ -248,7 +247,7 @@ fn header_lines(text: &str) -> Option<Vec<&str>> {
         if code_marker(line) {
             return None;
         }
-        if let Some(value) = header_value(line) {
+        if let Some(value) = header_value(line, "package-requires") {
             let mut out = vec![value?];
             out.extend(lines.map_while(continuation));
             return Some(out);
@@ -1285,6 +1284,7 @@ mod tests {
                     text,
                     crate::position::Encoding::Utf16,
                     &crate::project::DiagnosticFilter::default(),
+                    &[],
                 )
                 .len()
         };

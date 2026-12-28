@@ -989,7 +989,9 @@ fn required_builtin_el_gz_and_elc_only_libraries_resolve_symbols() {
                   (fake-hidden-fn 1 2)\n\
                   (fake-hidden-sub-fn fake-hidden-var)\n\
                   (fake-elc-fn 1 2)\n\
-                  fake-elc-var)\n";
+                  fake-elc-var)\n\
+                (provide 'check)\n\
+                ;;; check.el ends here\n";
     let file = install.uri("check.el");
     let doc = json!({"uri": file});
     let mut messages = initialize(
@@ -1247,12 +1249,14 @@ fn special_variables_and_forward_macros_do_not_corrupt_unused_local_or_rename() 
                     (fake-url-fetch)))\n\
                 (defun use-forward-macro ()\n\
                   (let ((sym 1))\n\
-                    (later-macro sym)))\n\
+                    (use-later-macro sym)))\n\
                 (defun use-unrelated ()\n\
                   (let ((dead-local 1))\n\
                     42))\n\
-                (defmacro later-macro (var)\n\
-                  `(1+ ,var))\n";
+                (defmacro use-later-macro (var)\n\
+                  `(1+ ,var))\n\
+                (provide 'use)\n\
+                ;;; use.el ends here\n";
     fs::write(&use_path, text).unwrap();
     let uri = install.uri("use.el");
     let doc = json!({"uri": uri});

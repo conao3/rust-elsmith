@@ -13,6 +13,7 @@ use crate::analysis::{Analysis, Import, Origin, Role, Space, analyze};
 use crate::catalog::{read_library_text, summarize_elc};
 use crate::formatting::{Indent, extract_indentation_specs};
 use crate::intel::{Parsed, definition_usage_and_doc_span, string_value};
+use crate::package::{Surroundings, declared_package, user_init_file};
 use crate::position::{self, Encoding};
 use crate::project::Environment;
 use crate::syntax::{Tree, coding_cookie};
@@ -110,6 +111,9 @@ pub struct FileIndex {
     pub(crate) indent_specs: Vec<(String, Indent)>,
     pub round_trips: bool,
     pub dependency: bool,
+    /// The package that the file declares with a `Package-Requires` header or
+    /// as a `*-pkg.el` descriptor.
+    pub(crate) package: Option<String>,
 }
 
 impl FileIndex {
@@ -184,6 +188,7 @@ impl FileIndex {
             indent_specs,
             round_trips,
             dependency,
+            package: declared_package(path, text),
         })
     }
 
@@ -241,6 +246,7 @@ impl FileIndex {
                 indent_specs: Vec::new(),
                 round_trips: false,
                 dependency: true,
+                package: None,
             });
         }
         None
@@ -845,6 +851,51 @@ impl Workspace {
     #[cfg(test)]
     fn watched(&self) -> usize {
         self.watched.len()
+    }
+
+    /// What the files on disk around `path` say about its package, or `None`
+    /// for a file outside the workspace.
+    pub(crate) fn surroundings(&self, path: &Path) -> Option<Surroundings> {
+        let real = fs::canonicalize(path);
+        let path = real.as_deref().unwrap_or(path);
+        let environment = self
+            .environments
+            .iter()
+            .filter(|environment| path.starts_with(&environment.root))
+            .max_by_key(|environment| environment.root.components().count())?;
+        let mut out = Surroundings {
+            manifest: environment.packages.clone(),
+            relative: path
+                .strip_prefix(&environment.root)
+                .ok()
+                .map(Path::to_owned),
+            ..Surroundings::default()
+        };
+        let mut nearby = Vec::new();
+        for file in self.files() {
+            if file.dependency || file.path == path || !file.path.starts_with(&environment.root) {
+                continue;
+            }
+            let (Some(dir), Some(name)) = (
+                file.path.parent(),
+                file.path.file_name().and_then(|name| name.to_str()),
+            ) else {
+                continue;
+            };
+            out.user_config |= user_init_file(name);
+            if path.parent() == Some(dir) {
+                out.siblings
+                    .extend(name.strip_suffix(".el").map(str::to_owned));
+            }
+            if let Some(package) = &file.package
+                && path.starts_with(dir)
+            {
+                nearby.push((dir.components().count(), package.clone()));
+            }
+        }
+        nearby.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        out.nearby = nearby.into_iter().map(|(_, package)| package).collect();
+        Some(out)
     }
 
     pub fn by_uri(&self, uri: &str) -> Option<&FileIndex> {

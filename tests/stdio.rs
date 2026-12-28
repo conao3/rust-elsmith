@@ -246,7 +246,7 @@ fn file_check_and_trust_use_pascal_case_and_cli_exit_codes() {
 fn navigates_within_a_file_over_stdio() {
     let temp = tempfile::tempdir().unwrap();
     let uri = "file:///tmp/nav.el";
-    let text = ";;; nav.el --- Navigation -*- lexical-binding: t -*-\r\n;;; Code:\r\n(defun nav-emoji (😀 x) \"Doc 日本.\" (list 😀 x))\r\n(nav-emoji 1 2)\r\n";
+    let text = ";;; nav.el --- Navigation -*- lexical-binding: t -*-\r\n;;; Code:\r\n(defun nav-emoji (😀 x) \"Doc 日本.\" (list 😀 x))\r\n(nav-emoji 1 2)\r\n(provide 'nav)\r\n;;; nav.el ends here\r\n";
     let at = |line: u32, character: u32| json!({"line": line, "character": character});
     let doc = json!({"uri": uri});
     let request = |id: u32, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});

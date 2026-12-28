@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::convention::{self, Finding};
 use crate::navigation::Lines;
 use crate::position::Encoding;
 use crate::project::DiagnosticFilter;
@@ -151,7 +152,7 @@ impl Drop for Job {
 }
 
 #[derive(Deserialize)]
-struct Finding {
+struct OracleFinding {
     source: String,
     start: usize,
     end: Option<usize>,
@@ -162,15 +163,15 @@ struct Finding {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Report {
-    byte_compile: Vec<Finding>,
-    checkdoc: Vec<Finding>,
+    byte_compile: Vec<OracleFinding>,
+    checkdoc: Vec<OracleFinding>,
     package_lint: PackageLint,
 }
 
 #[derive(Deserialize)]
 struct PackageLint {
     status: String,
-    findings: Vec<Finding>,
+    findings: Vec<OracleFinding>,
     message: Option<String>,
 }
 
@@ -183,11 +184,14 @@ impl Report {
         )
     }
 
+    /// The static `conventions` replace package-lint's findings of the same
+    /// rules.
     pub fn diagnostics(
         self,
         text: &str,
         encoding: Encoding,
         filter: &DiagnosticFilter,
+        conventions: &[Finding],
     ) -> Vec<Value> {
         let lines = Lines::new(text, encoding);
         // The static `emacs-version-requirement` check replaces package-lint's
@@ -207,6 +211,9 @@ impl Report {
             .chain(self.package_lint.findings.into_iter().filter(|finding| {
                 !(static_versions
                     && crate::emacs_version::package_lint_version_message(&finding.message))
+                    && !offsets.get(finding.start).is_some_and(|&offset| {
+                        convention::replaces(conventions, text, &finding.message, offset)
+                    })
             }))
             .filter(|finding| !filter.is_disabled(&finding.source))
             .filter_map(|finding| {
