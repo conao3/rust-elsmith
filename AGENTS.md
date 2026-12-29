@@ -8,7 +8,7 @@ elsmith is an Emacs Lisp language server. The executable synchronizes text over 
 - Treat project files (`elsmith.toml`, `Keg`, `Eask`, `Cask`, `.dir-locals.el`) as data parsed in Rust. Never evaluate them, and never let them choose the Emacs binary.
 - Run the catalog extractor only with an absolute Emacs path from `--emacs`, the user `config.toml` or `PATH`, in an empty temporary directory with a cleared environment.
 - Keep the parser faithful to `read0` in Emacs 31.1 `src/lread.c`. `make corpus` must report zero error nodes and zero form-count mismatches against Emacs `read`.
-- Stage `lean/` and `.leanfran/cache/` with any source change to a `lean!` block.
+- Stage `lean/`, `.leanfran/rust/cache/` and `leanfran.manifest.json` with any source change to a `lean!` block.
 - Add a useful theorem and a leanassay test in the same change as a new Rust-called generated function.
 - Preserve the user allowlist as the sole authority for workspace trust. `trust add-root` refuses the filesystem root, the home directory and its parents without `--force`.
 - Keep `check check-file` on the server's code path: `lsp::check_source` opens the text as a document of the resolved workspace. Search `PATH` for Emacs with the current and checked workspaces excluded.
@@ -48,7 +48,7 @@ The position and replacement proofs adapt the structural models from [lsp-touchs
 
 ## Mutation audit
 
-`audit/Audit/` runs `#assay` for every generated function called by Rust and for the helpers of the cookie scanner, the rename check and the active parameter. The audit uses Lean 4.35.0 and [leanassay](https://github.com/conao3/lean-leanassay/tree/da091b2d76c449ecb2894de1e7f9650c5a2edb0f). `make audit` runs Lake with `--wfail` and requires zero warnings, holes, untested mutants and timeouts. Equivalent mutants are based on the inputs tested.
+`audit/Audit/` runs `#assay` for every generated function called by Rust and for the helpers of the cookie scanner, the rename check and the active parameter. The audit uses Lean 4.37.1 and [leanassay](https://github.com/conao3/lean-leanassay/tree/4cae4b77005175b03a18331412d5cf8cf6374286). `make audit` runs Lake with `--wfail` and requires zero warnings, holes, untested mutants and timeouts. Equivalent mutants are based on the inputs tested.
 
 | Function | Mutants | Killed | Holes | Equivalent | Untyped |
 | --- | ---: | ---: | ---: | ---: | ---: |

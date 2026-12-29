@@ -1,6 +1,9 @@
 import Leanassay
 import LeanRustGen.Embed.elsmith.h3bb0016c750440d9.proved
 
+instance (priority := high) : Plausible.Arbitrary Char where
+  arbitrary := Plausible.Gen.elements ['a', 'b', '\n', 'é', '日', '😀'] (by decide)
+
 instance (priority := high) : Plausible.Arbitrary String where
   arbitrary := return String.ofList (← Plausible.Gen.listOf Plausible.Arbitrary.arbitrary)
 

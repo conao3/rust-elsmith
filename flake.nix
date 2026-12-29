@@ -113,6 +113,7 @@
               rustc
               rustfmt
               inputs.leanfran.packages.${system}.leanfran
+              (inputs.leanfran.packages.${system}.cargo-leanfran.overrideAttrs { doCheck = false; })
               (inputs.leankeel.packages.${system}.default.overrideAttrs { doCheck = false; })
               (inputs.touchstone.packages.${system}.default.overrideAttrs { doCheck = false; })
             ];

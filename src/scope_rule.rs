@@ -11,7 +11,7 @@ leanfran::lean! {
       | special (name : String)
       deriving DecidableEq, Repr
 
-    inductive Resolution where
+    inductive SymbolResolution where
       | lexical (id : Nat)
       | dynamic (id : Nat)
       | free
@@ -44,7 +44,7 @@ leanfran::lean! {
             rw [h', h'']
 
     def resolveSymbol (lexical : Bool) (globals : List String) :
-        List Entry → Namespace → String → Resolution
+        List Entry → Namespace → String → SymbolResolution
       | [], _, _ => .free
       | .special _ :: rest, ns, name => resolveSymbol lexical globals rest ns name
       | .binder bns bname id :: rest, ns, name =>
@@ -182,7 +182,7 @@ leanfran::lean! {
     "#
 }
 
-pub use proved::{Entry, Namespace, Resolution, Site};
+pub use proved::{Entry, Namespace, Site, SymbolResolution};
 
 pub fn binder(ns: Namespace, name: &str, id: usize) -> Entry {
     Entry::Binder {
@@ -198,7 +198,7 @@ pub(crate) fn resolve_owned(
     chain: Vec<Entry>,
     ns: Namespace,
     name: &str,
-) -> Resolution {
+) -> SymbolResolution {
     proved::resolve_symbol(lexical, globals, chain, ns, name)
 }
 
@@ -218,12 +218,12 @@ pub fn can_local_rename(
     )
 }
 
-pub fn binder_id(resolution: &Resolution) -> Option<usize> {
+pub fn binder_id(resolution: &SymbolResolution) -> Option<usize> {
     match resolution {
-        Resolution::Lexical { id } | Resolution::Dynamic { id } => Some(
+        SymbolResolution::Lexical { id } | SymbolResolution::Dynamic { id } => Some(
             usize::try_from(u64::try_from(id.clone()).expect("an id fits in u64"))
                 .expect("an id fits in usize"),
         ),
-        Resolution::Free => None,
+        SymbolResolution::Free => None,
     }
 }

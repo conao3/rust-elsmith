@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::elisp_header::{self, Cookie};
-use crate::scope_rule::{self, Entry, Namespace, Resolution, Site};
+use crate::scope_rule::{self, Entry, Namespace, Site, SymbolResolution};
 use crate::syntax::{Kind, Node, Tree};
 
 const MAX_DEPTH: usize = 400;
@@ -510,7 +510,7 @@ impl<'a> Walker<'a> {
                 ns,
                 &name,
             );
-            dynamic = matches!(resolution, Resolution::Dynamic { .. });
+            dynamic = matches!(resolution, SymbolResolution::Dynamic { .. });
             binder = scope_rule::binder_id(&resolution);
         }
         self.out.occurrences.push(Occurrence {
@@ -546,7 +546,7 @@ impl<'a> Walker<'a> {
             &name,
         );
         self.record_site(space, &name);
-        let dynamic = matches!(resolution, Resolution::Dynamic { .. });
+        let dynamic = matches!(resolution, SymbolResolution::Dynamic { .. });
         let raw_end = self.scope_range.1;
         let closed_end = if raw_end > 0
             && self

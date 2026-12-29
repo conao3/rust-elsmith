@@ -1,0 +1,56 @@
+{
+  "format": "leanfran-manifest",
+  "version": 1,
+  "languages": {
+    "rust": {
+      "compiler": "8/4.37.1",
+      "require": [],
+      "inputs": "",
+      "blocks": [
+        {
+          "name": "elsmith::capabilities::proved",
+          "source": "src/capabilities.rs",
+          "hash": "cbefb07c3b0bfc6525af1327fa95f62bfa93485a3b9baf808f8e0cc5c45fd80d",
+          "files": [".leanfran/rust/cache/cbefb07c3b0bfc6525af1327fa95f62bfa93485a3b9baf808f8e0cc5c45fd80d.rs"]
+        },
+        {
+          "name": "elsmith::diagnostic_generation::proved",
+          "source": "src/diagnostic_generation.rs",
+          "hash": "c1acb6933850c65d8ab18484359b71841a64f1a793dd6add87398311ad02caef",
+          "files": [".leanfran/rust/cache/c1acb6933850c65d8ab18484359b71841a64f1a793dd6add87398311ad02caef.rs"]
+        },
+        {
+          "name": "elsmith::elisp_header::proved",
+          "source": "src/elisp_header.rs",
+          "hash": "3e7762485eecc4ae7f74838fbcef62bdd63cb15db88bde6ad3f0ef2b30512454",
+          "files": [".leanfran/rust/cache/3e7762485eecc4ae7f74838fbcef62bdd63cb15db88bde6ad3f0ef2b30512454.rs"]
+        },
+        {
+          "name": "elsmith::lifecycle::proved",
+          "source": "src/lifecycle.rs",
+          "hash": "3ec226b6c06cce7f2430d2fcb959dd6fae2410e98dccd118c949e2a9e88a139f",
+          "files": [".leanfran/rust/cache/3ec226b6c06cce7f2430d2fcb959dd6fae2410e98dccd118c949e2a9e88a139f.rs"]
+        },
+        {
+          "name": "elsmith::position::proved",
+          "source": "src/position.rs",
+          "hash": "210093e9a7f1a9ffbfde220b0805d7ce220d36bc27727694a9eba924eccc4bc7",
+          "files": [".leanfran/rust/cache/210093e9a7f1a9ffbfde220b0805d7ce220d36bc27727694a9eba924eccc4bc7.rs"]
+        },
+        {
+          "name": "elsmith::scope_rule::proved",
+          "source": "src/scope_rule.rs",
+          "hash": "9171c3f9172b288b63c49a0ec8fc9c0ef1ca162496310b6ea943eb10ec5f38f5",
+          "files": [".leanfran/rust/cache/9171c3f9172b288b63c49a0ec8fc9c0ef1ca162496310b6ea943eb10ec5f38f5.rs"]
+        },
+        {
+          "name": "elsmith::signature::proved",
+          "source": "src/signature.rs",
+          "hash": "6da092c75d87af08580a8c283e0e142b95bfbe8785cb68b94fef6122522c1834",
+          "files": [".leanfran/rust/cache/6da092c75d87af08580a8c283e0e142b95bfbe8785cb68b94fef6122522c1834.rs"]
+        }
+      ],
+      "files": []
+    }
+  }
+}

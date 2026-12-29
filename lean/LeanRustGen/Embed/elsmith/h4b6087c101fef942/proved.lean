@@ -10,7 +10,7 @@ inductive Entry where
   | special (name : String)
   deriving DecidableEq, Repr
 
-inductive Resolution where
+inductive SymbolResolution where
   | lexical (id : Nat)
   | dynamic (id : Nat)
   | free
@@ -43,7 +43,7 @@ theorem declaredSpecial_iff (name : String) (chain : List Entry) :
         rw [h', h'']
 
 def resolveSymbol (lexical : Bool) (globals : List String) :
-    List Entry → Namespace → String → Resolution
+    List Entry → Namespace → String → SymbolResolution
   | [], _, _ => .free
   | .special _ :: rest, ns, name => resolveSymbol lexical globals rest ns name
   | .binder bns bname id :: rest, ns, name =>
